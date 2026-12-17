@@ -32,7 +32,7 @@ The theme list is empty at first, so you need to download it once:
 
 Then go back to **Browse** and click any theme. Blender changes right away.
 
-When you find one you like, click **Save Preferences** (at the bottom of every page) so Blender keeps it after a restart. Want Blender's normal look back? Use **Restore Blender Theme** in **Settings**.
+When you find one you like, click **Save Preferences** (at the bottom of every page) so Blender keeps it after a restart. Changed your mind? **Settings > Blender Theme** has **Restore Previous Theme** (the look you had before) and **Restore Blender Theme** (Blender's own default colors).
 
 ## What you can do
 
@@ -76,7 +76,7 @@ GPL-3.0-or-later, the license Blender requires for add-ons. The full text is in 
 ## Credits
 
 - Original add-on ("Palette", © 2025 NXSTYNATE, GPL-3.0-or-later): [nxstynate/palette](https://github.com/nxstynate/palette)
-- Palette Studio changes and maintenance: **Pr83-Glitch** (2025–present)
+- Palette Studio changes and maintenance: **Pr83-Glitch**
 
 NXSTYNATE's original copyright and license notices are kept in the source code.
 
