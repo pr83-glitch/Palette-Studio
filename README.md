@@ -1,4 +1,4 @@
-![Palette Studio - Blender ANSI themes](assets/palette%20studio%20banner.png)
+![Palette Studio - Blender ANSI themes](assets/palette-studio-banner-1600x600.png)
 
 # Palette Studio
 
@@ -8,7 +8,7 @@
 
 Turn the color schemes you already use in your terminal into full Blender themes.
 
-![Palette Studio demo](assets/palette%20studio%20demo.gif)
+▶️ **[Watch the demo video](assets/palette-studio-demo-video.mp4)**
 
 Palette Studio pulls palettes from a few public theme repositories and rebuilds them as complete Blender UI themes: surfaces, borders, text, accents, viewport and node colors, the whole thing. Browse, preview, tweak, apply, and keep the ones you like.
 
