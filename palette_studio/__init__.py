@@ -36,6 +36,7 @@ import os
 import uuid
 import traceback
 import xml.etree.ElementTree as ET
+from bpy.app.handlers import persistent
 from bpy.props import (
     StringProperty,
     IntProperty,
@@ -600,7 +601,11 @@ class PALETTE_STUDIO_OT_refresh_repo(Operator):
                     live.themes_loaded = False
                     return
                 live.themes_loaded = True
-                _populate_theme_list(bpy.context.window_manager, themes)
+                wm = bpy.context.window_manager
+                query = wm.palette_studio_theme_search
+                if query:
+                    themes = repo.search_themes(query, themes)
+                _populate_theme_list(wm, themes)
                 prefs._redraw_after_apply()
             except Exception:
                 traceback.print_exc()
@@ -686,8 +691,7 @@ class PALETTE_STUDIO_OT_load_palette(Operator):
         theme_item = wm.palette_studio_themes[idx]
 
         try:
-            palette_theme = iterm_parser.parse_theme_file(
-                theme_item.path, theme_item.variant)
+            palette_theme = _parse_theme_item(theme_item)
             _snapshot_before_first_apply(context)
             _populate_palette_from_theme(wm, palette_theme)
             if not prefs._reapply_loaded_palette(context, reset_axes=True):
@@ -701,6 +705,14 @@ class PALETTE_STUDIO_OT_load_palette(Operator):
         return {'FINISHED'}
 
 
+def _parse_theme_item(item):
+    """Parse a browser entry; a Noctalia variant keeps its "(Dark)"/"(Light)" name."""
+    palette_theme = iterm_parser.parse_theme_file(item.path, item.variant)
+    if item.variant and item.name:
+        palette_theme["name"] = item.name
+    return palette_theme
+
+
 def _theme_preset_path(name):
     """Path of an existing saved theme preset with this name, else None.
 
@@ -711,6 +723,15 @@ def _theme_preset_path(name):
     if not name:
         return None
     try:
+        # Saving writes AddPresetBase.as_filename(name).xml, which turns
+        # brackets, dots, spaces etc. into "_": look for that exact file
+        # first, or "X (Dark)" never matches and cannot be overwritten.
+        from bl_operators.presets import AddPresetBase
+        filename = AddPresetBase.as_filename(name)
+        if filename:
+            found = bpy.utils.preset_find(filename, "interface_theme", ext=".xml")
+            if found:
+                return found
         return bpy.utils.preset_find(
             name, "interface_theme", display_name=True, ext=".xml") or None
     except Exception:
@@ -736,7 +757,11 @@ def _save_theme_preset(context, name, existing_path=None):
     target = os.path.join(root, filename + '.xml')
     if existing_path:
         target = os.path.abspath(existing_path)
-        if (os.path.commonpath((root, os.path.realpath(target))) != root
+        try:
+            inside = os.path.commonpath((root, os.path.realpath(target))) == root
+        except ValueError:  # different drives on Windows
+            inside = False
+        if (not inside
                 or bpy.utils.is_path_builtin(target)
                 or bpy.utils.is_path_extension(target)
                 or os.path.islink(target)):
@@ -748,6 +773,8 @@ def _save_theme_preset(context, name, existing_path=None):
     pending_path = os.path.join(root, pending_name + '.xml')
     theme = context.preferences.themes[0]
     previous_path = theme.filepath
+    menu = bpy.types.USERPREF_MT_interface_theme_presets
+    previous_label = menu.bl_label
     published = False
     try:
         result = _write_theme_preset(pending_name)
@@ -763,6 +790,8 @@ def _save_theme_preset(context, name, existing_path=None):
     finally:
         if not published:
             theme.filepath = previous_path
+            # The native writer renames the menu to the pending file.
+            menu.bl_label = previous_label
         if os.path.isfile(pending_path):
             os.remove(pending_path)
 
@@ -897,13 +926,37 @@ def detach_loaded_palette(context):
     addon_prefs.last_selected_theme_variant = ''
     # A newly chosen native preset owns its gradients, not the previous palette.
     addon_prefs.look_style_shading_defaults = ''
-    # ...and its own text colours: a saved native text snapshot is stale.
+    # ...and its own text/grid colours: saved native snapshots are stale.
     addon_prefs.native_text_snapshot = ''
+    addon_prefs.native_grid_snapshot = ''
+    addon_prefs.palette_applied = False
     _suppress_theme_selection = True
     try:
         wm.palette_studio_theme_active = -1
     finally:
         _suppress_theme_selection = False
+    # A Text/Grid override that is still switched on keeps applying to the
+    # new native theme. The preset loads after this reset hook, so wait a tick.
+    if (addon_prefs.finetune_text_custom or addon_prefs.finetune_text_sel_custom
+            or addon_prefs.finetune_grid_custom):
+        if not bpy.app.timers.is_registered(_refresh_native_overrides):
+            bpy.app.timers.register(_refresh_native_overrides, first_interval=0.0)
+
+
+def _refresh_native_overrides():
+    """Re-apply still-enabled global overrides to a native theme (one-shot)."""
+    try:
+        context = bpy.context
+        addon_prefs = context.preferences.addons[__package__].preferences
+        if context.window_manager.palette_studio_palette_loaded:
+            return None
+        if addon_prefs.finetune_text_custom or addon_prefs.finetune_text_sel_custom:
+            prefs._on_global_text_update(addon_prefs, context)
+        if addon_prefs.finetune_grid_custom:
+            prefs._on_grid_color_update(addon_prefs, context)
+    except Exception:
+        traceback.print_exc()
+    return None
 
 
 _native_reset_previous = globals().get('_native_reset_previous')
@@ -995,12 +1048,24 @@ def snapshot_previous_theme(context):
 
 
 def _snapshot_before_first_apply(context):
-    """Snapshot once per detached state: the first palette apply only."""
+    """Snapshot once per detached state: the first palette apply only.
+
+    ``palette_applied`` (saved with the preferences) also covers the cases
+    where the session flag is lost while Blender still shows a palette: a
+    restart that cannot reselect the last palette, or File > New / Open.
+    """
     try:
         if context.window_manager.palette_studio_palette_loaded:
             return
+        addon_prefs = context.preferences.addons[__package__].preferences
     except Exception:
         return
+    if getattr(addon_prefs, "palette_applied", False):
+        return
+    # Put the native text/grid colours back first so a still-enabled global
+    # override is not saved as part of the "previous" theme. The palette
+    # apply that follows overwrites the theme anyway.
+    prefs.restore_native_overrides(context, addon_prefs)
     snapshot_previous_theme(context)
 
 
@@ -1245,7 +1310,10 @@ class PALETTE_STUDIO_OT_surprise_me(Operator):
             return {'CANCELLED'}
         current = wm.palette_studio_theme_active
         choices = [index for index in range(count) if index != current]
-        wm.palette_studio_theme_active = random.choice(choices or [0])
+        if not choices:
+            self.report({'INFO'}, "Only one palette in the list")
+            return {'CANCELLED'}
+        wm.palette_studio_theme_active = random.choice(choices)
         return {'FINISHED'}
 
 
@@ -1429,8 +1497,7 @@ def _on_theme_active_update(self, context):
     try:
         from . import iterm_parser, blender_theme_map, apply
 
-        palette_theme = iterm_parser.parse_theme_file(
-            theme_item.path, theme_item.variant)
+        palette_theme = _parse_theme_item(theme_item)
         _apply_accent_overrides(palette_theme, addon_prefs)
         palette = blender_theme_map.build_palette(palette_theme)
         _snapshot_before_first_apply(context)
@@ -1609,6 +1676,13 @@ def _populate_theme_list(wm, themes_list, sort_mode=None, filter_mode=None):
 _ensuring_theme_list = False
 
 
+@persistent
+def _on_load_post(*_args):
+    """File > New / Open replace the WindowManager and empty the list."""
+    global _theme_list_initialized
+    _theme_list_initialized = False
+
+
 def _ensure_theme_list(context):
     """Queue one cache restore outside draw; an empty filtered list is initialized."""
     if _theme_list_initialized or _ensuring_theme_list:
@@ -1672,7 +1746,7 @@ def _restore_theme_list_now(context):
         if index >= 0 and not wm.palette_studio_palette_loaded:
             item = wm.palette_studio_themes[index]
             try:
-                palette_theme = iterm_parser.parse_theme_file(item.path, item.variant)
+                palette_theme = _parse_theme_item(item)
                 _populate_palette_from_theme(wm, palette_theme)
             except Exception:
                 traceback.print_exc()
@@ -1815,6 +1889,10 @@ def register():
         _migrate_legacy_preferences()
         prefs.initialize_settings()
     _install_native_theme_hook()
+    if _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
+    # The Cancel button can be drawn for a child that outlived a disable.
+    download_job.register()
 
 
 def unregister():
@@ -1824,10 +1902,13 @@ def unregister():
     _theme_list_initialized = False
     # Pending callbacks must not fire into a half-removed add-on.
     _remove_native_theme_hook()
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
     download_job.shutdown()
     cancel_live_apply()
-    if bpy.app.timers.is_registered(_restore_theme_list):
-        bpy.app.timers.unregister(_restore_theme_list)
+    for timer in (_restore_theme_list, _refresh_native_overrides):
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
 
     # Tolerant removal: a previous register() may have stopped partway, so a
     # property can legitimately be missing here.

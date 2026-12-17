@@ -1,6 +1,6 @@
 # Palette Studio
 
-**Version `1.2.2`.** Adds Blender 5.3 support, Restore Previous Theme and several fixes (see the 1.2.2 notes below). Builds on 1.2.1, where iTerm2 became the default main collection for new preferences; existing saved source choices and the optional Noctalia default are unchanged.
+**Version `1.3.0`.** Refreshed **Look Styles** (four clean flat styles in a 2×2 grid: Default, Card, Studio, Tinted), Outliner readability improvements, and reliability fixes for Restore Previous Theme, preset saving, the palette list, and global overrides (see the 1.3.0 notes below). Builds on 1.2.2 (Blender 5.3 support and Restore Previous Theme) and 1.2.1 defaults. Existing saved source choices and the optional Noctalia default are unchanged.
 
 A full workspace rework with a
 current-palette hero card and a slim, read-only ANSI 0–7 preview, larger icon navigation,
@@ -63,22 +63,21 @@ The editor follows the palette selected in Browse. All 20 slots are large color 
 ### Finetune (formerly Appearance)
 Finetune controls are arranged into four collapsible groups: Interface, Fonts & Text, Viewport and Animation. Channel Text overrides are no longer shown; existing saved values remain compatible. New profiles start with these groups collapsed; existing saved fold states are preserved. Settings still update live and saved identifiers are unchanged.
 
-**Look Style** is a row of clickable tiles above the groups and applies live to a loaded palette:
+**Look Style** is a 2×2 grid of clickable tiles above the groups and applies live to a loaded palette:
 
-- **Default** — the former Layered style: distinct tones for editor background, panels and controls. Selected for new profiles, with Roundness 0.5. Selecting it sets Outline 1/2/3 to Background. Navigation/Tabs background alpha is 0.0; Outliner Active Object follows palette Background and Selected Objects follow palette Foreground.
-- **Card** — distinct, opaque panel surfaces, softer corners and comparatively flat controls. This does not change Blender's panel spacing or layout.
-- **Outlined** — flat surfaces, opaque panel backgrounds (alpha 1.0) and crisp control borders, with restrained corners. Selecting it sets Outline 2 and Outline 3 to Foreground; later manual picks still work and survive ordinary palette updates.
-- **Inset** — darker, recessed panel surfaces and lighter controls.
-- **Accent** — Card-like surfaces with restrained primary-accent tint on panel and editor headers.
+- **Default** — the layered treatment: distinct tones for editor background, panels and controls, transparent tabs and Roundness 0.5. Selected for new profiles. Selecting it sets Outline 1/2/3 to Background. Outliner Active and Selected Object names follow palette Foreground (in every Look Style).
+- **Card** — distinct, opaque panel surfaces, softer corners (Roundness 0.8) and comparatively flat controls. This does not change Blender's panel spacing or layout.
+- **Studio** — high-contrast workstation depth with recessed editor headers, subpanels and inputs, crisp panel headers, bright controls, an opaque tab rail and Roundness 0.4.
+- **Tinted** — pill-soft corners (Roundness 0.95) with a restrained atmospheric tint drawn from your Primary accent across panels, headers and controls, and transparent tabs.
 
-All styles use flat controls without emboss, set toolbar/sidebar background alpha to 0.0 and derive restrained surface shades from the palette. Shades/tints adapt to light/dark backgrounds and are reduced if they would compromise source text contrast. Palette swatches, accents, viewport object/axis/animation colors and the viewport canvas are not recolored by surface styling. Custom Background 1/2 picks bypass generated RGB shades and tints, custom text wins, and outline picks remain editable. Selecting a style sets Roundness; manual tweaks persist until the next style selection. Default seeds all three outlines to Background; Outlined seeds Outline 2/3 to Foreground; the other styles leave picks unchanged. Default now means the Layered treatment, not restoration of the old appearance or native gradients. Save Preferences keeps the choice; Save Palette Preset captures the visible styling. Without a loaded palette, choosing a style only prepares the preference for the next palette—it does not repaint a native preset. The original Default, Soft and Accent Wash are removed; their saved selections migrate to the new Default without changing Blender's saved appearance at startup. Minimal and Shaded were removed earlier. Saved Layered selections keep their appearance and are now labeled Default.
+All four styles use flat controls without emboss, opaque panels (alpha 1.0), set toolbar/sidebar background alpha to 0.0 and derive restrained surface shades from the palette. Shades and tints adapt to light/dark backgrounds and are reduced if they would compromise source text contrast. Palette swatches, accents, viewport object/axis/animation colors and the viewport canvas are not recolored by surface styling. Custom Background 1/2 picks bypass generated RGB shades and tints, custom text wins, and outline picks remain editable. Selecting a style sets Roundness; manual tweaks persist until the next style selection. Default seeds all three outlines to Background; the other styles leave outline picks unchanged. Save Preferences keeps the choice; Save Palette Preset captures the visible styling. Without a loaded palette, choosing a style only prepares the preference for the next palette—it does not repaint a native preset. Outlined, Inset and Accent (along with earlier removed styles) migrate cleanly to Default on startup without changing Blender's saved appearance. Saved Default (Layered) and Card selections keep their exact appearance.
 
 **Interface**
 
 - **Accent Colors** - pick which palette slot drives each of the three accents (Primary, Secondary, Tertiary). Defaults are Yellow, Cyan, and Selection.
 - **Outline 1** - which palette slot draws the main widget outlines, borders and separators. Defaults to Background; selecting Default restores that pick.
 - **Outline 2** - which palette slot draws Panel and Toolbar Item outlines at 0.3 alpha. Defaults to Background. It also covers scrollbar and radio-button outlines.
-- **Outline 3** - which palette slot draws Regular, Tool, Toggle, Option, Box, List Item and Menu outlines at 0.3 alpha, plus the Value Slider outline at full source alpha. Defaults to Background; selecting Outlined sets it to Foreground.
+- **Outline 3** - which palette slot draws Regular, Tool, Toggle, Option, Box, List Item and Menu outlines at 0.3 alpha, plus the Value Slider outline at full source alpha. Defaults to Background.
 - **Background 1** and **Background 2** - tick a row to override that surface with Blender's colour picker. Background 1 covers panels, editor backgrounds, headers and the striped list rows; Background 2 covers widget bodies, buttons and the other non-outline surfaces. Unticked stored defaults follow the palette background (Background 2 follows Background 1); Look Styles shade the applied UI surfaces while leaving these stored defaults unchanged. The viewport canvas has separate controls below.
 - **Selected text** on tabs, toggles, radio buttons and list items follows Background 1 rather than the palette's foreground, so it stays readable on the accent fill behind it.
 - **Text fields**, in all styles: Item follows Secondary at alpha 0.3, Selected Text follows palette Foreground, and Inner Selected follows the raw palette Background (not a shaded or custom surface). Global text overrides still win. Editor Outline follows Primary at alpha 0.1.
@@ -89,7 +88,7 @@ All styles use flat controls without emboss, set toolbar/sidebar background alph
 **Fonts & Text**
 
 - **Interface Font** - Blender's native file picker, exactly the same setting as Preferences → Interface → Text Rendering → Interface Font. It changes the global Blender UI font, works without a palette loaded, and is not overwritten by applying palettes. Use Save Preferences to keep it. An empty path uses Blender's default font; this path is a Blender preference, not part of a theme XML preset.
-- **Text Color** and **Text Selected** - global overrides that repaint every text and selected-text color in Blender. Flip the **Custom** toggle off and the palette's colors come straight back.
+- **Text Color** and **Text Selected** - global overrides for the main interface text and selected-text colors (widgets, lists, Outliner object names and editor text). Flip the **Custom** toggle off and the palette's colors come straight back.
 - **Font Size** and **Shadow** - checkbox-enabled overrides. Unchecked groups are untouched on palette application; turning an override off restores each font style's own captured points/shadow values, rather than imposing one value on all styles. Global **Text Color** and **Selected Text** overrides sit alongside them.
 
 **Viewport**
@@ -108,7 +107,7 @@ All styles use flat controls without emboss, set toolbar/sidebar background alph
 **Animation**
 
 - **Playhead** and **Selected Keys** - the frame indicator and selected keyframes, in your palette's colors.
-- **Keyframe borders** - Dope Sheet/Timeline normal and selected border alpha is 0.0 in every Look Style.
+- **Keyframe borders** - Dope Sheet/Timeline normal border alpha is 0.0; the selected border uses the palette foreground at full opacity.
 
 A couple of deliberate choices: in Edit Mode, unselected edges and vertex dots use ANSI 0, and bone fills use ANSI 7; these are the palette's own colors, not synthesized black/white. Panel and menu shadow strength is never touched, so that one is still yours.
 
@@ -120,7 +119,15 @@ A couple of deliberate choices: in Edit Mode, unselected edges and vertex dots u
 - **Blender Theme** - a boxed card, initially closed. **Restore Blender Theme** returns to Blender's default theme and detaches the current palette. Native preset selection stays at the bottom of Browse.
 
 ### Save Palette Preset
-On the Palette page. Load or edit a palette, click it, give it a name, and Blender saves it as a normal theme preset. If the name already exists, the dialog warns you and asks for overwrite confirmation. The native writer stages a UUID-named XML, validates it, and only then replaces the user preset. Existing presets are backed up under `~/Documents/Backup/Agent Backup/Palette Studio Presets`; a write, validation, backup or replacement failure preserves the original. Built-in and extension presets cannot be overwritten: choose a new name.
+On the Palette page. Load or edit a palette, click it, give it a name, and Blender saves it as a normal theme preset. If the name already exists, the dialog warns you and asks for overwrite confirmation. The native writer stages a UUID-named XML, validates it, and only then replaces the user preset. A write, validation or replacement failure preserves the original. Built-in and extension presets cannot be overwritten: choose a new name.
+
+### 1.3.0 — Refreshed Look Styles and reliability fixes
+
+- **Look Styles:** Kept **Default** and **Card**, dropped **Outlined**, **Inset** and **Accent** (existing saved selections migrate to **Default** on startup without changing your saved theme), and added two new flat, modern styles in a 2×2 grid: **Studio** (high-contrast workstation depth with recessed headers and inputs) and **Tinted** (pill-soft corners with a live primary-accent atmospheric wash).
+- **Outliner readability:** Active and selected object names use the palette foreground in every Look Style.
+- **Restore Previous Theme:** Keeps the theme you had before your first palette, even after File > New/Open or a restart.
+- **Palette list & presets:** The palette list refills after File > New or File > Open; saving over an existing preset with symbols in its name (for example "Nord (Dark)") overwrites it in place; after applying a palette, Blender's own theme Save no longer overwrites the preset you last loaded.
+- **Overrides & polish:** Global Text overrides reach list text and Outliner object names; turning Grid Color Custom off without a palette loaded puts back the preset's own grid color; active editor outline is themed on Blender 4.5 too; Light/Dark detection works for two-variant files; slow connections get more download time; Surprise Me tells you when there is only one palette.
 
 ### 1.2.2 — Blender 5.3 support and review fixes
 

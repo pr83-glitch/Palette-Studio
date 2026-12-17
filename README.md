@@ -2,7 +2,7 @@
 
 # Palette Studio
 
-**Version `1.2.2`.** Adds Blender 5.3 support, Restore Previous Theme and several fixes (see the 1.2.2 notes below). Builds on 1.2.1, which made iTerm2 the default main source for new preferences. Existing saved source choices and the optional Noctalia default are preserved.
+**Version `1.3.0`.** Refreshed **Look Styles** (four clean flat styles in a 2×2 grid: Default, Card, Studio, Tinted), Outliner readability improvements, and reliability fixes for Restore Previous Theme, preset saving, the palette list, and global overrides (see the 1.3.0 notes below). Builds on 1.2.2 (Blender 5.3 support and Restore Previous Theme) and 1.2.1 defaults. Existing saved source choices and the optional Noctalia default are preserved.
 
 1000+ easy to customize themes in 1 click!
 
@@ -49,16 +49,46 @@ By default iTerm2-Color-Schemes is the main source. Enable the others on the **S
 
 Everything lives in **Edit > Preferences > Add-ons > Palette Studio**, and in the 3D Viewport sidebar (<kbd>N</kbd>) under the **Palette Studio** tab, so you can open it while you work.
 
-### The workspace — v1.2.2
+### The workspace — v1.3.0
 
 The complete UI is available in both Preferences and the sidebar. A current-palette hero card with a slim, single-row ANSI 0–7 preview sits above four icon task pages. The preview is read-only; use Palette to edit colors.
 
 - **Browse** — a large always-visible search, All / Dark / Light filter pills, sort, a clickable favorite star on every palette row and the collapsible **Blender Presets** section at the bottom. The shuffle button picks a **Surprise Me** random palette. Use the **Palette** page to edit.
 - **Palette** — a two-column color workbench: every one of the 20 live-editable slots is a large swatch tile with its label, grouped into Base Colors, Standard ANSI and Bright ANSI. **Show Hex** adds a hex field under each tile; **Quick Adjust** sits below the colors, starts expanded in new profiles and keeps saved fold choices. Reset, reload and Save Palette Preset remain available.
-- **Finetune** (formerly Appearance) — five clickable **Look Style** tiles: Default (formerly Layered), Card, Outlined, Inset and Accent. Default is selected for new profiles. **Interface**, **Fonts & Text**, **Viewport** and **Animation** are boxed disclosures that start collapsed in new profiles. Fonts & Text contains Blender's native Interface Font picker and all text/font overrides. Viewport adds Static/Gradient/Vignette backgrounds, custom Gradient A/B picks and Swap A/B.
+- **Finetune** (formerly Appearance) — four clickable **Look Style** tiles in a 2×2 grid: **Default**, **Card**, **Studio** and **Tinted**. Default is selected for new profiles. **Interface**, **Fonts & Text**, **Viewport** and **Animation** are boxed disclosures that start collapsed in new profiles. Fonts & Text contains Blender's native Interface Font picker and all text/font overrides. Viewport adds Static/Gradient/Vignette backgrounds, custom Gradient A/B picks and Swap A/B.
 - **Settings** — boxed **Sources** and **Blender Theme** cards. Six remote sources sit in a two-column grid. **Download Palettes** and **Unload Palettes** stay together without a section heading; progress and Cancel appear during downloads. **noctalia sync (optional)** imports the current local Noctalia theme when that source is enabled. Restore Blender Theme is inside its card; native presets stay in Browse.
 
 The current build maps Common > Animation > Channels to bright blue, Sub-channels to blue, Active Channel Group to bright green and Channel Group to green. Selected Dope Sheet/Timeline keyframe borders use the palette foreground at full opacity. The header preview shows exact palette colors and stays read-only.
+
+### 1.3.0 — Refreshed Look Styles and reliability fixes
+
+- **Look Styles:** Kept **Default** and **Card**, dropped **Outlined**, **Inset** and **Accent** (existing saved selections migrate cleanly to **Default** on startup without repainting Blender's saved theme), and added two new flat, modern styles in a clean 2×2 grid:
+  - **Studio** — high-contrast workstation depth with recessed headers and inputs, distinct panel headers and bright controls.
+  - **Tinted** — pill-soft corners with a subtle primary-accent wash across panels and controls that adapts live to your Primary accent pick.
+- **Outliner readability:** Active and selected object names use the palette foreground in every Look Style, so they stay readable instead of blending into the background.
+- **Restore Previous Theme:** Keeps the theme you had before your first palette, even after File > New/Open or a restart.
+- **Palette list & presets:** The palette list no longer comes up empty after File > New or File > Open; saving over an existing preset with symbols in its name (for example "Nord (Dark)") overwrites it instead of creating a duplicate; after a palette is applied, Blender's own theme Save no longer overwrites the preset you last loaded.
+- **Overrides & polish:** Global Text overrides now reach list text and Outliner object names; turning Grid Color Custom off without a palette loaded puts back the preset's own grid color; active editor outline is themed on Blender 4.5 too; Light/Dark detection works for two-variant files; slow connections get more download time; Surprise Me tells you when there is only one palette.
+
+### 1.2.2 — Blender 5.3 support and review fixes
+
+- Works on Blender 4.5 LTS, 5.2 LTS and 5.3. Blender 5.3 removed a few theme colors (editor header text and title colors, the File Browser selected-file color); Palette Studio skips what a version does not have and keeps everything else.
+- **Restore Previous Theme** (Settings) returns to the theme Blender showed before the first palette was applied.
+- Noctalia dark and light variants are starred independently; older favorites keep working.
+- Turning a global Text or Text Selected override off, with no palette loaded, brings back the theme's own colors.
+- A palette that fails to load now shows the reason in the header card instead of failing silently.
+- Downloads: old download logs are pruned (the newest five are kept), and a refresh where every source fails is reported as an error.
+- The unused Local-folder source mode and a few hidden legacy settings were removed. Your files are never touched.
+- Developer option: start Blender with `PALETTE_STUDIO_DEBUG=1` to print the theme fields the running Blender version does not have.
+
+### 1.2.1 — default source and header hotfix
+
+- iTerm2-Color-Schemes replaces NvChad as the default main source for new preferences. Existing saved source choices are unchanged; Noctalia remains enabled by default.
+- Removes the "1000+ palettes, ready to explore." message from the empty header.
+
+### 1.2.0 — workspace cleanup
+
+Removes the Channel Text controls from Finetune, the source/apply footer from Browse, and extra Download/Noctalia section headings and messages from Settings. Saved preferences and download guards remain intact. Install through Blender.
 
 ## Requirements
 

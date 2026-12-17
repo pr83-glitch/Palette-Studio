@@ -982,14 +982,15 @@ def _fill_missing_ansi(theme):
 SUPPORTED_EXTENSIONS = {".itermcolors", ".yml", ".yaml", ".conf", ".lua", ".toml", ".json"}
 
 
-def is_dark_file(filepath, default=True):
+def is_dark_file(filepath, default=True, variant=""):
     """Classify a theme file as dark or light from its background colour.
 
+    *variant* picks the Dark/Light half of a two-variant file (Noctalia).
     Best-effort: returns *default* when the file cannot be parsed.
     """
     try:
         from . import color_math as cm
-        bg = parse_theme_file(filepath).get("bg")
+        bg = parse_theme_file(filepath, variant).get("bg")
         if not bg:
             return default
         return cm.is_dark(bg)

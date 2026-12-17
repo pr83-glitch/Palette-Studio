@@ -362,6 +362,9 @@ def start(mode, cache_dir=None, enabled_sources=None,
     kwargs = {}
     if os.name == "posix":
         kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        # No console window flashing up for the background Blender.
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         process = subprocess.Popen(
             command, cwd=job_dir, env=environment, stdin=subprocess.PIPE,
@@ -666,11 +669,23 @@ def _register_cancel_operator():
     try:
         bpy.utils.register_class(_cancel_operator_class())
     except Exception:
-        # A same-idname operator is already registered (e.g. from `classes`);
-        # the UI button resolves to it and must keep working.
-        pass
+        # A same-idname operator registered elsewhere still serves the button,
+        # but it is not ours to unregister. Anything else is a real failure.
+        if hasattr(bpy.types, "PALETTE_STUDIO_OT_cancel_download"):
+            return True
+        traceback.print_exc()
+        return False
     _CANCEL_OPERATOR["registered"] = True
     return True
+
+
+def register():
+    """Register the Cancel operator with the add-on.
+
+    ``shutdown()`` keeps a still-exiting child's handle, so after a quick
+    disable/enable ``is_running()`` can be True and the UI draws Cancel.
+    """
+    _register_cancel_operator()
 
 
 def _unregister_cancel_operator():

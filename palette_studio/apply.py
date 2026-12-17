@@ -84,6 +84,10 @@ def _set_color(obj, attr, color):
     try:
         setattr(obj, attr, color)
         return
+    except AttributeError:
+        # Read-only in this Blender version: skip it, never abort the apply.
+        _note_skipped(obj, attr)
+        return
     except (TypeError, ValueError):
         pass
 
@@ -172,8 +176,11 @@ def _iter_theme_structs(struct, depth=0):
             yield item
 
 
-_TEXT_FIELDS = ('text',)
-_SELECTED_FIELDS = ('text_sel', 'text_selected')
+# Plain text colours. ``list_text``/``list_text_hi`` are the 4.5 animation
+# channel labels (5.x uses regions.channels.text), and the Outliner draws
+# object names with ``active_object``/``selected_object``.
+_TEXT_FIELDS = ('text', 'list_text', 'active_object', 'selected_object')
+_SELECTED_FIELDS = ('text_sel', 'text_selected', 'list_text_hi')
 
 
 def _iter_theme_paths(struct, path="", depth=0):
@@ -241,20 +248,24 @@ def restore_theme_text(theme, snapshot):
 def override_theme_text(theme, text=None, selected=None):
     """Force every plain text (or text-selected) colour in the theme.
 
-    ``text`` overrides fields literally named ``text`` (every editor space,
-    the Channels/Scrubbing regions and all UI widget colour sets).
-    ``selected`` overrides ``text_sel`` / ``text_selected``. A None argument
-    leaves that group untouched. Fields such as ``text_hi``,
-    ``header_text`` and ``button_text`` are deliberately not touched.
+    ``text`` overrides the ``_TEXT_FIELDS`` (every editor space, the
+    Channels/Scrubbing regions, all UI widget colour sets, 4.5 channel labels
+    and Outliner object names). ``selected`` overrides ``_SELECTED_FIELDS``.
+    A None argument leaves that group untouched. Fields such as ``text_hi``,
+    ``header_text``, ``button_text`` and panel titles are deliberately not
+    touched: they keep their palette mapping.
     """
     if text is None and selected is None:
         return
     for struct in _iter_theme_structs(theme):
         if text is not None:
-            _set_color(struct, 'text', text)
+            for field in _TEXT_FIELDS:
+                if hasattr(struct, field):
+                    _set_color(struct, field, text)
         if selected is not None:
-            _set_color(struct, 'text_sel', selected)
-            _set_color(struct, 'text_selected', selected)
+            for field in _SELECTED_FIELDS:
+                if hasattr(struct, field):
+                    _set_color(struct, field, selected)
 
 
 # Default roundness used when the add-on preferences are unavailable.
@@ -349,18 +360,31 @@ def apply_theme_to_blender(palette):
     except Exception:
         _sizes = {"edge_width": 1, "vertex_size": 3, "facedot_size": 3, "outline_width": 1}
     if _prefs is not None:
-        # A palette replaces the native theme, so a saved native text snapshot
-        # (see prefs._on_global_text_update) no longer describes it.
+        # A palette replaces the native theme, so saved native text/grid
+        # snapshots (see prefs._sync_native_*) no longer describe it.
         _try_set(_prefs, 'native_text_snapshot', '')
+        _try_set(_prefs, 'native_grid_snapshot', '')
+        # Survives restarts and File > New: the theme now is a palette, so the
+        # next apply must not save it as the "previous" (native) theme.
+        _try_set(_prefs, 'palette_applied', True)
+    # The theme is no longer the native preset it was loaded from. Clear the
+    # preset path so the Presets menu and its Save button do not offer to
+    # overwrite that preset with palette colours. Restore Previous Theme keeps
+    # the original path in its snapshot metadata.
+    try:
+        bpy.context.preferences.themes[0].filepath = ''
+        bpy.types.USERPREF_MT_interface_theme_presets.bl_label = "Presets"
+    except Exception:
+        pass
 
-    from .look_styles import surface_palette
+    from .look_styles import surface_palette, tabs_alpha as style_tabs_alpha
     style = getattr(_prefs, 'look_style', 'LAYERED') or 'LAYERED'
     p = surface_palette(palette, style,
                         getattr(_prefs, 'finetune_bg_primary_custom', False),
                         getattr(_prefs, 'finetune_bg_secondary_custom', False))
     panel_alpha = 1.0
     sub_alpha = panel_alpha
-    tabs_alpha = 0.0 if style == 'LAYERED' else 1.0
+    tabs_alpha = style_tabs_alpha(style)
     source_bg = palette.get("theme_bg") or palette["ui_bg"]
 
     # Finetune > Dopesheet Texts: seed this palette's default channel text
@@ -537,6 +561,7 @@ def apply_theme_to_blender(palette):
     apply_roundness(theme, roundness)
     # Primary accent is subtle enough not to compete with widget outlines.
     _set_color(ui, 'editor_outline', _rgba(p["accent_primary"], 0.1))
+    _set_color(ui, 'editor_outline_active', p["ui_accent"])  # 4.5 and 5.x
     _set_color(ui, 'editor_border', p["editor_border"])
 
     # --- Axis & gizmo ---
@@ -820,8 +845,11 @@ def apply_theme_to_blender(palette):
     _set_color(o, 'match', p["ui_accent"])
     _set_color(o, 'selected_highlight', p["list_highlight"])  # palette selection
     _set_color(o, 'active', p["list_highlight"])  # Themes > Outliner > Active Highlight
-    _set_color(o, 'selected_object', p["ui_text"] if style == 'LAYERED' else _rgba(p["obj_selected"], 0.3))
-    _set_color(o, 'active_object', source_bg if style == 'LAYERED' else _rgba(p["black"], 0.5))
+    # Object names use the theme foreground in every Look Style, so the active
+    # object is never plainer than other selected ones; the row highlights
+    # (selected_highlight / active) show selection.
+    _set_color(o, 'selected_object', p["ui_text"])
+    _set_color(o, 'active_object', p["ui_text"])
     _set_color(o, 'edited_object', _rgba(p["success"], 0.3))
     _set_color(o, 'row_alternate', _rgba(p["row_alternate"], 0.5))
 
@@ -1200,7 +1228,6 @@ def apply_theme_to_blender(palette):
         # (panel_back, panel_header, panel_sub_back already set above
         #  in the shared UI section — these are the NEW 5.0 properties)
         _set_color(ui, 'panel_active', _rgba(p["ui_accent"], 0.15))
-        _set_color(ui, 'editor_outline_active', p["ui_accent"])
 
     # =====================================================================
     # Finetune > Text / Text Selected: global overrides. Applied last so they

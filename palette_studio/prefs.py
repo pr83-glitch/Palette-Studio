@@ -179,9 +179,6 @@ def _on_look_style_update(self, context):
         self.finetune_roundness = ROUNDNESS[self.look_style]
         if self.look_style == 'LAYERED':
             self.outline_color = self.outline_color_2 = self.outline_color_3 = 'bg'
-        elif self.look_style == 'OUTLINED':
-            self.outline_color_2 = 'fg'
-            self.outline_color_3 = 'fg'
     # A style selection must not repaint a native preset without a loaded palette.
     _reapply_loaded_palette(context)
 
@@ -329,6 +326,11 @@ def _on_grid_color_update(self, context):
         return
 
     grid = _effective_grid_color(prefs)
+    custom = prefs.finetune_grid_custom
+    try:
+        loaded = bool(context.window_manager.palette_studio_palette_loaded)
+    except Exception:
+        loaded = False
 
     # Show the effective color in the swatch when not overridden.
     _suppress_grid_update = True
@@ -340,17 +342,75 @@ def _on_grid_color_update(self, context):
     finally:
         _suppress_grid_update = False
 
+    theme_v3d = context.preferences.themes[0].view_3d
+    if not loaded:
+        # Native preset: save its own grid colour when Custom turns on, and
+        # put it back when Custom turns off (never the last palette's default).
+        if custom and not prefs.native_grid_snapshot:
+            try:
+                prefs.native_grid_snapshot = json.dumps(list(theme_v3d.grid))
+            except Exception:
+                pass
+        elif not custom:
+            if prefs.native_grid_snapshot:
+                _restore_native_grid(context, prefs)
+                prefs.native_grid_snapshot = ""
+                _redraw_after_apply('VIEW_3D')
+            return
+
     # Apply RGBA directly — property is size=4. Linear -> sRGB for the theme.
     rgba = _srgb_from_linear_rgba(grid)
     try:
-        context.preferences.themes[0].view_3d.grid = rgba
+        theme_v3d.grid = rgba
     except Exception:
         try:
-            context.preferences.themes[0].view_3d.grid = rgba[:3]
+            theme_v3d.grid = rgba[:3]
         except Exception:
             pass
 
     _redraw_after_apply('VIEW_3D')
+
+
+def _restore_native_grid(context, prefs):
+    """Write the saved native grid colour back (does not clear the snapshot)."""
+    try:
+        values = [float(v) for v in json.loads(prefs.native_grid_snapshot)]
+    except (TypeError, ValueError):
+        return
+    grid = context.preferences.themes[0].view_3d
+    try:
+        grid.grid = values
+    except Exception:
+        try:
+            grid.grid = values[:3]
+        except Exception:
+            pass
+
+
+def restore_native_overrides(context, prefs):
+    """Put the native theme's own text/grid colours back before a snapshot.
+
+    Used right before the first palette apply saves the "previous theme", so a
+    still-enabled global Text/Grid override is not captured as part of it.
+    The snapshots are kept here; the palette apply clears them.
+    """
+    if prefs is None:
+        return
+    from . import apply
+    theme = context.preferences.themes[0]
+    try:
+        snapshot = json.loads(prefs.native_text_snapshot or "{}")
+    except ValueError:
+        snapshot = {}
+    if isinstance(snapshot, dict):
+        for group in ("text", "sel"):
+            if group in snapshot:
+                try:
+                    apply.restore_theme_text(theme, snapshot[group])
+                except Exception:
+                    traceback.print_exc()
+    if prefs.native_grid_snapshot:
+        _restore_native_grid(context, prefs)
 
 
 @_guard_updates
@@ -401,7 +461,10 @@ def seed_grid_defaults(grid_rgba):
 
 def seed_viewport_background_defaults(background, black):
     """Refresh palette-derived RGB swatches without overwriting custom picks."""
-    prefs = bpy.context.preferences.addons[__package__].preferences
+    try:
+        prefs = bpy.context.preferences.addons[__package__].preferences
+    except Exception:
+        return
     with suspend_updates():
         for suffix, color in (('a', background), ('b', black)):
             stored = cm.srgb_to_linear(color[:3])
@@ -753,14 +816,15 @@ def migrate_finetune_colors_to_linear(prefs):
     _suppress_grid_update = True
     _suppress_global_text_update = True
     try:
+        # Mark it done first: a partial failure must never convert twice.
+        prefs.finetune_colorspace_linear = True
         for name, def_name in _COLORSPACE_MIGRATION_RGB:
             setattr(prefs, name, cm.srgb_to_linear(tuple(getattr(prefs, name))[:3]))
             setattr(prefs, def_name, cm.srgb_to_linear(tuple(getattr(prefs, def_name))[:3]))
         prefs.finetune_grid = _linear_from_srgb_rgba(tuple(prefs.finetune_grid))
         prefs.finetune_grid_def = _linear_from_srgb_rgba(tuple(prefs.finetune_grid_def))
-        prefs.finetune_colorspace_linear = True
     except Exception:
-        return
+        traceback.print_exc()
     finally:
         _suppress_dope_update = False
         _suppress_grid_update = False
@@ -1003,12 +1067,12 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
     look_style: EnumProperty(
         name="Look Style",
         description="Surface treatment; preserves palette colors and custom overrides",
-        # Keep Layered=8 and the other surviving IDs stable across upgrades.
+        # Keep LAYERED=8, CARD=3, TINTED=13 and STUDIO=15 stable across upgrades;
+        # removed IDs (0..2, 4..7, 9..12, 14, 16) migrate cleanly to Default.
         items=[('LAYERED', "Default", "Layered background, panel and control tones", 8),
                ('CARD', "Card", "Distinct panel surfaces, soft corners and flat controls", 3),
-               ('OUTLINED', "Outlined", "Flat surfaces and crisp control borders", 5),
-               ('INSET', "Inset", "Recessed panel surfaces with lighter controls", 6),
-               ('ACCENT', "Accent", "Card surfaces with restrained accent-tinted headers", 7)],
+               ('STUDIO', "Studio", "High-contrast workstation depth with recessed headers and inputs", 15),
+               ('TINTED', "Tinted", "Pill-soft corners with a cohesive primary-accent wash", 13)],
         default='LAYERED', update=_on_look_style_update,
     )
     # Legacy restoration fields retained only for saved-preference compatibility.
@@ -1223,6 +1287,20 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
         description="Native theme text colours saved while a Text override is on "
                     "(no palette loaded), restored when it is turned off",
         default="",
+        options={'HIDDEN'},
+    )
+    native_grid_snapshot: StringProperty(
+        name="Native Grid Snapshot",
+        description="Native 3D Viewport grid colour saved while the Grid override "
+                    "is on (no palette loaded), restored when it is turned off",
+        default="",
+        options={'HIDDEN'},
+    )
+    palette_applied: BoolProperty(
+        name="Palette Applied",
+        description="A palette is currently applied to Blender's theme; the "
+                    "previous-theme snapshot is kept until it is detached",
+        default=False,
         options={'HIDDEN'},
     )
     last_selected_theme_path: StringProperty(
@@ -1798,16 +1876,17 @@ def _draw_palette(layout, prefs, context):
 def _draw_appearance(layout, prefs, context):
     styles = layout.box()
     styles.label(text="Choose a Look", icon='SHADING_RENDERED')
-    tiles = (('LAYERED', 'SHADING_SOLID'), ('CARD', 'MOD_BEVEL'),
-             ('OUTLINED', 'MOD_WIREFRAME'), ('INSET', 'MOD_SUBSURF'))
+    tiles = (
+        ('LAYERED', 'SHADING_SOLID'),
+        ('CARD', 'MOD_BEVEL'),
+        ('STUDIO', 'WORKSPACE'),
+        ('TINTED', 'COLOR'),
+    )
     grid = styles.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
     for style, icon in tiles:
         row = grid.row()
         row.scale_y = 1.25
         row.prop_enum(prefs, "look_style", style, icon=icon)
-    row = styles.row()
-    row.scale_y = 1.25
-    row.prop_enum(prefs, "look_style", 'ACCENT', icon='COLOR')
     if not context.window_manager.palette_studio_palette_loaded:
         styles.label(text="Load a palette to try these looks live.", icon='INFO')
 

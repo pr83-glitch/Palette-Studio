@@ -64,6 +64,11 @@ from contextlib import contextmanager
 _GITHUB_ARCHIVE = "https://github.com/{repo}/archive/{revision}.zip"
 
 _MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024
+# Total time allowed for one archive download. Stalls are bounded separately
+# by the 30-second socket timeout; the Cancel button always works.
+_DOWNLOAD_BUDGET_S = 120
+_DOWNLOAD_BUDGET_UNKNOWN_S = 600
+_DOWNLOAD_MIN_RATE = 50_000  # bytes per second
 _MAX_ARCHIVE_ENTRIES = 100000
 _MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 _MAX_THEME_FILE_BYTES = 8 * 1024 * 1024
@@ -544,7 +549,7 @@ def _download_bytes(url, cancel=None):
 
     chunks = []
     total = 0
-    deadline = time.monotonic() + 120
+    budget = _DOWNLOAD_BUDGET_S
     with urllib.request.urlopen(req, context=context, timeout=30) as response:
         declared = response.headers.get("Content-Length")
         if declared:
@@ -557,11 +562,18 @@ def _download_bytes(url, cancel=None):
                     f"Download is larger than "
                     f"{_MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB"
                 )
+            # Large archives on a slow link get more time (~50 KB/s floor).
+            budget = max(budget, declared_bytes / _DOWNLOAD_MIN_RATE)
+        else:
+            # Size unknown (chunked transfer): allow a slow link more time.
+            budget = _DOWNLOAD_BUDGET_UNKNOWN_S
+        deadline = time.monotonic() + budget
         read_chunk = getattr(response, 'read1', response.read)
         while True:
             _check_cancel(cancel)
             if time.monotonic() >= deadline:
-                raise TimeoutError("Theme download exceeded the 120-second budget")
+                raise TimeoutError(
+                    f"Theme download exceeded the {int(budget)}-second budget")
             chunk = read_chunk(_DOWNLOAD_CHUNK)
             if not chunk:
                 break
@@ -939,7 +951,7 @@ def ensure_index_flags():
 
     for t in themes:
         if "dark" not in t:
-            t["dark"] = is_dark_file(t.get("path", ""))
+            t["dark"] = is_dark_file(t.get("path", ""), variant=t.get("variant", ""))
 
     try:
         save_index(index)
