@@ -20,6 +20,7 @@ Add-on preferences for the Palette.
 
 import bpy
 import json
+import time
 import traceback
 from contextlib import contextmanager
 from functools import wraps
@@ -63,8 +64,62 @@ def _guard_updates(callback):
     @wraps(callback)
     def guarded(self, context):
         if not updates_suspended():
+            schedule_save()
             return callback(self, context)
     return guarded
+
+
+# ----------------------------------------------------------------------
+# Auto-save
+# ----------------------------------------------------------------------
+# Blender can only save all of its preferences at once, and its own auto-save
+# runs only on quit. Changes are coalesced: a slider drag is one save.
+_SAVE_DELAY = 1.0
+_save_deadline = 0.0
+
+
+def schedule_save(force=False):
+    """Save Blender's preferences shortly after the last change.
+
+    Never runs in background or --factory-startup sessions: those would
+    replace the user's real preferences with a temporary state.
+    """
+    global _save_deadline
+    if bpy.app.background or bpy.app.factory_startup:
+        return
+    try:
+        if not force and not bpy.context.preferences.addons[__package__].preferences.auto_save:
+            # Blender's own save-on-quit should still notice the change.
+            bpy.context.preferences.is_dirty = True
+            return
+    except Exception:
+        return
+    _save_deadline = time.monotonic() + _SAVE_DELAY
+    if not bpy.app.timers.is_registered(_run_save):
+        bpy.app.timers.register(_run_save, first_interval=_SAVE_DELAY, persistent=True)
+
+
+def _run_save():
+    remaining = _save_deadline - time.monotonic()
+    if remaining > 0:
+        return max(0.05, remaining)
+    try:
+        bpy.ops.wm.save_userpref()
+    except Exception:
+        traceback.print_exc()
+    return None
+
+
+def cancel_save():
+    """Drop a pending save (called from unregister)."""
+    if bpy.app.timers.is_registered(_run_save):
+        bpy.app.timers.unregister(_run_save)
+
+
+def _on_auto_save_update(self, context):
+    # Forced, so that switching it off is itself remembered.
+    if not updates_suspended():
+        schedule_save(force=True)
 
 
 # All Finetune colour pickers are `subtype='COLOR'` properties, which Blender
@@ -124,13 +179,16 @@ def _reapply_loaded_palette(context, reset_axes=False):
         return False
 
     try:
-        from . import _build_theme_from_palette, blender_theme_map, apply
+        from . import (_build_theme_from_palette, _store_palette_session,
+                       blender_theme_map, apply)
         prefs = context.preferences.addons[__package__].preferences
         palette_theme = _build_theme_from_palette(wm, prefs, reset_axes)
         palette = blender_theme_map.build_palette(palette_theme)
         result = apply.apply_theme_to_blender(palette)
         if result is not True:
             raise RuntimeError(result)
+        _store_palette_session(wm)
+        schedule_save()
     except Exception:
         traceback.print_exc()
         return False
@@ -191,19 +249,156 @@ def _on_finetune_color_update(self, context):
     _reapply_loaded_palette(context)
 
 
-@_guard_updates
-def _on_finetune_update(self, context):
-    """Live-apply 3D viewport geometry sizes when Finetune values change."""
+# Finetune values written straight to theme fields: (preference, section, field).
+# They have no Custom toggle; ``finetune_touched`` lists the ones the user set.
+# The first row of each preference is the field its number is read from.
+# NURBS / Grease Pencil points (at most 10 in Blender) and the UV editor have
+# sizes of their own.
+_THEME_FIELDS = (
+    ("finetune_edge_width", "view_3d", "edge_width"),
+    ("finetune_edge_width", "image_editor", "edge_width"),
+    ("finetune_vertex_size", "view_3d", "vertex_size"),
+    ("finetune_vertex_size", "view_3d", "gp_vertex_size"),
+    ("finetune_vertex_size", "image_editor", "vertex_size"),
+    ("finetune_facedot_size", "view_3d", "facedot_size"),
+    ("finetune_facedot_size", "image_editor", "facedot_size"),
+    ("finetune_outline_width", "view_3d", "outline_width"),
+    ("finetune_icon_border", "user_interface", "icon_border_intensity"),
+    ("finetune_cam_passepartout", "view_3d", "camera_passepartout"),
+)
+_FIELD_NAMES = tuple(dict.fromkeys(row[0] for row in _THEME_FIELDS))
+# Part of a palette's look: a palette sets these to the add-on default. Sizes
+# are not colours, so a palette leaves the theme's own sizes alone.
+_PALETTE_FIELDS = ("finetune_icon_border", "finetune_cam_passepartout")
+
+
+def _field_key(name, section, field):
+    """Snapshot key; the first field of a preference uses its name (1.3.5)."""
+    first = next(row for row in _THEME_FIELDS if row[0] == name)
+    return name if first == (name, section, field) else f"{section}.{field}"
+
+
+def _plain_value(value):
+    """RNA value as plain, JSON-ready and comparable data."""
+    if isinstance(value, float):
+        return round(value, 4)
+    return value if isinstance(value, (str, int)) else [round(v, 4) for v in value]
+
+
+def _default_value(prefs, name):
+    rna = prefs.bl_rna.properties[name]
+    return tuple(rna.default_array) if getattr(rna, "is_array", False) else rna.default
+
+
+def _is_default(prefs, name):
+    return _plain_value(getattr(prefs, name)) == _plain_value(_default_value(prefs, name))
+
+
+def _saved_theme_fields(prefs):
     try:
-        prefs = context.preferences.addons[__package__].preferences
-        v3d = context.preferences.themes[0].view_3d
-        v3d.edge_width = prefs.finetune_edge_width
-        v3d.vertex_size = prefs.finetune_vertex_size
-        v3d.facedot_size = prefs.finetune_facedot_size
-        v3d.outline_width = prefs.finetune_outline_width
-    except Exception:
+        saved = json.loads(prefs.native_fields_snapshot or "{}")
+    except ValueError:
+        saved = {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def touched_fields(prefs):
+    """Names of the ``_THEME_FIELDS`` preferences the user has set."""
+    try:
+        names = json.loads(prefs.finetune_touched or "[]")
+    except ValueError:
+        names = []
+    return {name for name in names if name in _FIELD_NAMES} if isinstance(names, list) else set()
+
+
+def _set_theme_field(theme, section, field, value):
+    """Write one field; a field this Blender lacks must not stop the others."""
+    try:
+        setattr(getattr(theme, section), field, value)
+    except (AttributeError, TypeError, ValueError):
+        traceback.print_exc()
+
+
+def write_theme_fields(context, prefs, palette=None):
+    """Write the values the user set in ``_THEME_FIELDS`` to the current theme.
+
+    The theme's own value is saved first and put back once a setting is reset.
+    Settings the user never set follow the theme. ``palette`` tells whether the
+    theme is a palette (default: whether one is loaded).
+    """
+    theme = context.preferences.themes[0]
+    if palette is None:
+        palette = context.window_manager.palette_studio_palette_loaded
+    touched = touched_fields(prefs)
+    saved = _saved_theme_fields(prefs)
+    for name, section, field in _THEME_FIELDS:
+        current = getattr(getattr(theme, section, None), field, None)
+        if current is None:
+            continue
+        key = _field_key(name, section, field)
+        if name in touched:
+            saved.setdefault(key, _plain_value(current))
+            value = getattr(prefs, name)
+        elif palette and name in _PALETTE_FIELDS:
+            saved.pop(key, None)
+            value = _default_value(prefs, name)
+        elif key in saved:
+            _set_theme_field(theme, section, field, saved.pop(key))
+            continue
+        else:
+            continue
+        if name == "finetune_cam_passepartout":
+            value = cm.linear_to_srgb(tuple(value))  # stored linear, theme is sRGB
+        _set_theme_field(theme, section, field, value)
+    prefs.native_fields_snapshot = json.dumps(saved) if saved else ""
+    show_theme_fields(context, prefs)
+
+
+def show_theme_fields(context, prefs):
+    """Show the theme's own value in every setting the user has not set."""
+    theme = context.preferences.themes[0]
+    touched = touched_fields(prefs)
+    with suspend_updates():
+        for name, section, field in _THEME_FIELDS:
+            if name in touched or _field_key(name, section, field) != name:
+                continue
+            value = getattr(getattr(theme, section, None), field, None)
+            if value is None:
+                continue
+            if name == "finetune_cam_passepartout":
+                value = cm.srgb_to_linear(tuple(value))
+            if _plain_value(getattr(prefs, name)) != _plain_value(value):
+                setattr(prefs, name, value)
+
+
+def _migrate_touched_fields(prefs):
+    """Before 1.3.7 a value counted as set when it was not the default."""
+    if prefs.finetune_touched:
         return
-    _redraw_after_apply('VIEW_3D')
+    touched = [name for name in _FIELD_NAMES if not _is_default(prefs, name)]
+    saved = _saved_theme_fields(prefs)
+    for name, section, field in _THEME_FIELDS:
+        # Older versions wrote these without saving the theme's own value while
+        # a palette was loaded; UV edges and face dots were never written.
+        if name in touched and (section, field) not in (
+                ("image_editor", "edge_width"), ("image_editor", "facedot_size")):
+            saved.setdefault(_field_key(name, section, field),
+                             _plain_value(_default_value(prefs, name)))
+    prefs.finetune_touched = json.dumps(touched)
+    prefs.native_fields_snapshot = json.dumps(saved) if saved else ""
+
+
+def _field_update(name):
+    """Update callback for one ``_THEME_FIELDS`` preference: remember and apply."""
+    @_guard_updates
+    def update(self, context):
+        self.finetune_touched = json.dumps(sorted(touched_fields(self) | {name}))
+        try:
+            write_theme_fields(context, self)
+        except Exception:
+            traceback.print_exc()
+        _redraw_after_apply()
+    return update
 
 
 # Guards programmatic writes to the Dopesheet text color properties so they
@@ -221,13 +416,40 @@ _suppress_bg_secondary_update = False
 @_guard_updates
 def _on_roundness_update(self, context):
     """Live-apply the Roundness value to every theme roundness setting."""
-    try:
-        from .apply import apply_roundness
-        theme = bpy.context.preferences.themes[0]
-        apply_roundness(theme, self.finetune_roundness)
-    except Exception:
-        return
+    write_roundness(context, self)
     _redraw_after_apply()
+
+
+def _roundness_targets(theme):
+    """{key: (owner, field)} for every roundness value in the theme."""
+    ui = theme.user_interface
+    targets = {"panel": (ui, "panel_roundness")}
+    for name in dir(ui):
+        if name.startswith("wcol_"):
+            targets[name] = (getattr(ui, name), "roundness")
+    return {key: target for key, target in targets.items() if hasattr(*target)}
+
+
+def write_roundness(context, prefs):
+    """Apply Roundness; on a native theme its own values are saved first."""
+    from .apply import apply_roundness
+    theme = context.preferences.themes[0]
+    if (not context.window_manager.palette_studio_palette_loaded
+            and not prefs.native_roundness_snapshot):
+        prefs.native_roundness_snapshot = json.dumps({
+            key: round(getattr(*target), 4) for key, target in _roundness_targets(theme).items()})
+    apply_roundness(theme, prefs.finetune_roundness)
+
+
+def _restore_native_roundness(context, prefs):
+    """Write the saved native roundness back (does not clear the snapshot)."""
+    try:
+        saved = json.loads(prefs.native_roundness_snapshot or "{}")
+        for key, target in _roundness_targets(context.preferences.themes[0]).items():
+            if key in saved:
+                setattr(*target, float(saved[key]))
+    except (AttributeError, TypeError, ValueError):
+        traceback.print_exc()
 
 
 def _effective_dope_colors(prefs):
@@ -348,7 +570,9 @@ def _on_grid_color_update(self, context):
         # put it back when Custom turns off (never the last palette's default).
         if custom and not prefs.native_grid_snapshot:
             try:
-                prefs.native_grid_snapshot = json.dumps(list(theme_v3d.grid))
+                prefs.native_grid_snapshot = json.dumps({
+                    name: list(getattr(theme_v3d, name))
+                    for name in _GRID_FIELDS if hasattr(theme_v3d, name)})
             except Exception:
                 pass
         elif not custom:
@@ -359,43 +583,89 @@ def _on_grid_color_update(self, context):
             return
 
     # Apply RGBA directly — property is size=4. Linear -> sRGB for the theme.
-    rgba = _srgb_from_linear_rgba(grid)
-    try:
-        theme_v3d.grid = rgba
-    except Exception:
-        try:
-            theme_v3d.grid = rgba[:3]
-        except Exception:
-            pass
+    _write_grid(theme_v3d, dict.fromkeys(_GRID_FIELDS, _srgb_from_linear_rgba(grid)))
 
     _redraw_after_apply('VIEW_3D')
 
 
+# ``grid_major`` (every tenth line) only exists in Blender 5.x.
+_GRID_FIELDS = ("grid", "grid_major")
+
+
+def _write_grid(theme_v3d, colors):
+    """Write {field: RGBA} to the viewport grid fields this Blender has."""
+    from .apply import _set_color
+    for name in _GRID_FIELDS:
+        if name in colors and hasattr(theme_v3d, name):
+            _set_color(theme_v3d, name, colors[name])
+
+
 def _restore_native_grid(context, prefs):
-    """Write the saved native grid colour back (does not clear the snapshot)."""
+    """Write the saved native grid colours back (does not clear the snapshot)."""
     try:
-        values = [float(v) for v in json.loads(prefs.native_grid_snapshot)]
-    except (TypeError, ValueError):
+        saved = json.loads(prefs.native_grid_snapshot)
+        if isinstance(saved, list):  # saved before 1.3.2: only the main grid
+            saved = {"grid": saved}
+        colors = {name: [float(v) for v in value] for name, value in saved.items()}
+    except (AttributeError, TypeError, ValueError):
         return
-    grid = context.preferences.themes[0].view_3d
+    _write_grid(context.preferences.themes[0].view_3d, colors)
+
+
+def seed_rows_defaults(rgba):
+    """Store the palette's own Outliner stripe (sRGB RGBA from apply.py)."""
+    prefs = bpy.context.preferences.addons[__package__].preferences
+    stored = _linear_from_srgb_rgba(rgba)
+    with suspend_updates():
+        prefs.finetune_rows_def = stored
+        if not prefs.finetune_rows_custom:
+            prefs.finetune_rows = stored
+
+
+def _restore_native_rows(context, prefs):
+    """Write the saved native stripe back (does not clear the snapshot)."""
     try:
-        grid.grid = values
-    except Exception:
-        try:
-            grid.grid = values[:3]
-        except Exception:
-            pass
+        color = [float(v) for v in json.loads(prefs.native_rows_snapshot)]
+        context.preferences.themes[0].outliner.row_alternate = color
+    except (TypeError, ValueError):
+        pass
+
+
+@_guard_updates
+def _on_rows_update(self, context):
+    """Live-apply the Outliner alternate-row colour; keep the swatch in sync.
+
+    Without a palette the theme is a native preset: its own colour is saved
+    when the override turns on and put back when it turns off (as for Grid).
+    """
+    outliner = context.preferences.themes[0].outliner
+    custom = self.finetune_rows_custom
+    if not custom:
+        with suspend_updates():
+            self.finetune_rows = tuple(self.finetune_rows_def)
+    if custom or context.window_manager.palette_studio_palette_loaded:
+        if (not context.window_manager.palette_studio_palette_loaded
+                and not self.native_rows_snapshot):
+            self.native_rows_snapshot = json.dumps(list(outliner.row_alternate))
+        outliner.row_alternate = _srgb_from_linear_rgba(tuple(self.finetune_rows))
+    elif self.native_rows_snapshot:
+        _restore_native_rows(context, self)
+        self.native_rows_snapshot = ""
+    _redraw_after_apply('OUTLINER')
 
 
 def restore_native_overrides(context, prefs):
-    """Put the native theme's own text/grid colours back before a snapshot.
+    """Put the native theme's own text/grid/font values back before a snapshot.
 
     Used right before the first palette apply saves the "previous theme", so a
-    still-enabled global Text/Grid override is not captured as part of it.
-    The snapshots are kept here; the palette apply clears them.
+    still-enabled Text/Grid/Font/Shadow override is not captured as part of it
+    (theme presets include the text styles). The palette apply that follows
+    clears the colour snapshots and enforces the font overrides again.
     """
     if prefs is None:
         return
+    _write_text_styles(prefs, font=prefs.finetune_font_custom,
+                       shadow=prefs.finetune_shadow_custom, native=True)
     from . import apply
     theme = context.preferences.themes[0]
     try:
@@ -411,29 +681,14 @@ def restore_native_overrides(context, prefs):
                     traceback.print_exc()
     if prefs.native_grid_snapshot:
         _restore_native_grid(context, prefs)
-
-
-@_guard_updates
-def _on_cam_passepartout_update(self, context):
-    """Live-apply the camera passepartout pick.
-
-    Palette-independent by design: the theme's passepartout always follows
-    this persistent pick (default literal #000000), it never follows a
-    palette and has no Custom/default pair. Reload snapshots are covered by
-    suspend_updates, so no separate suppress flag is needed. COLOR property
-    holds linear light; the theme field takes sRGB RGB (3-float RNA, no
-    alpha).
-    """
-    try:
-        prefs = context.preferences.addons[__package__].preferences
-    except Exception:
-        return
-    rgb = cm.linear_to_srgb(tuple(prefs.finetune_cam_passepartout))
-    try:
-        context.preferences.themes[0].view_3d.camera_passepartout = rgb
-    except Exception:
-        pass
-    _redraw_after_apply()
+    if prefs.native_rows_snapshot:
+        _restore_native_rows(context, prefs)
+    saved = _saved_theme_fields(prefs)
+    for name, section, field in _THEME_FIELDS:
+        key = _field_key(name, section, field)
+        if key in saved:
+            _set_theme_field(theme, section, field, saved[key])
+    _restore_native_roundness(context, prefs)
 
 
 def seed_grid_defaults(grid_rgba):
@@ -608,8 +863,7 @@ def _effective_global_text_sel(prefs):
 # ----------------------------------------------------------------------
 # 1.00-2.00 is the slider's window; Blender itself accepts 0.50-6.00 for
 # `PreferencesView.ui_scale`. Seeding only ever READS Blender - a write happens
-# when the user moves the slider, or when "Reset to Original" restores the
-# value that was found on load.
+# only when the user moves the slider.
 _suppress_ui_scale_update = False
 
 
@@ -642,29 +896,6 @@ def seed_ui_scale_defaults():
         pass
     finally:
         _suppress_ui_scale_update = False
-
-
-def restore_ui_scale_default():
-    """Reset to Original: put the interface scale back to the seeded value."""
-    global _suppress_ui_scale_update
-    try:
-        prefs = bpy.context.preferences.addons[__package__].preferences
-    except Exception:
-        return
-    value = float(getattr(prefs, "finetune_ui_scale_def", 1.0))
-    _suppress_ui_scale_update = True
-    try:
-        prefs.finetune_ui_scale = value
-    except Exception:
-        pass
-    finally:
-        _suppress_ui_scale_update = False
-    view = _view_prefs()
-    if view is not None:
-        try:
-            view.ui_scale = value
-        except Exception:
-            pass
 
 
 @_guard_updates
@@ -929,12 +1160,14 @@ def _ui_text_styles():
     return out
 
 
-def seed_text_style_defaults():
+def seed_text_style_defaults(font=None, shadow=None):
     """Snapshot each native text style independently while not overriding.
 
     Called after registration and by apply.py on every theme apply. A default is only recorded while
     the matching Custom toggle is off, so the snapshot stays the user's
-    original value and turning Custom off can restore it.
+    original value and turning Custom off can restore it. ``font``/``shadow``
+    force (True) or skip (False) a group when the caller knows that Blender
+    currently holds native values.
     """
     global _suppress_text_style_update
     try:
@@ -942,8 +1175,10 @@ def seed_text_style_defaults():
     except Exception:
         return
 
-    font_custom = bool(getattr(prefs, "finetune_font_custom", False))
-    shadow_custom = bool(getattr(prefs, "finetune_shadow_custom", False))
+    font_custom = (bool(getattr(prefs, "finetune_font_custom", False))
+                   if font is None else not font)
+    shadow_custom = (bool(getattr(prefs, "finetune_shadow_custom", False))
+                     if shadow is None else not shadow)
     if font_custom and shadow_custom:
         return
 
@@ -982,91 +1217,202 @@ def seed_text_style_defaults():
         _suppress_text_style_update = False
 
 
-def apply_text_style(prefs=None, custom_only=False):
-    """Write the Finetune text-style values into preferences.ui_styles.
+def _write_text_styles(prefs, font, shadow, native=False):
+    """Write the font-size and/or shadow group into preferences.ui_styles.
 
-    Custom off -> the snapshot value is written back (so switching Custom off
-    restores what the user had). Custom on -> the chosen value is enforced.
-    Font size covers Panel Title + Widget + Tooltip; shadow only Widget and
-    Tooltip. Palette application uses custom_only=True so disabled groups are
-    untouched; toggle callbacks restore per-style snapshots.
+    A group whose Custom toggle is on gets the chosen value; otherwise (or with
+    ``native``) every style gets its own snapshot value back. Font size covers
+    Panel Title + Widget + Tooltip; shadow only Widget and Tooltip.
     """
-    if prefs is None:
-        try:
-            prefs = bpy.context.preferences.addons[__package__].preferences
-        except Exception:
-            return
-
-    styles = _ui_text_styles()
-    if not styles:
+    if not (font or shadow):
         return
-
-    try:
-        if prefs.finetune_font_custom:
-            points = float(prefs.finetune_font_size)
-        else:
-            points = float(prefs.finetune_font_size_def)
-        if prefs.finetune_shadow_custom:
-            shadow = int(prefs.finetune_text_shadow)
-        else:
-            shadow = int(prefs.finetune_text_shadow_def)
-    except Exception:
-        return
-
     try:
         snapshots = json.loads(prefs.finetune_text_style_defaults or '{}')
         if not isinstance(snapshots, dict):
             snapshots = {}
     except (TypeError, ValueError):
         snapshots = {}
-    for index, (key, font_style) in enumerate(styles):
+    for index, (key, font_style) in enumerate(_ui_text_styles()):
         saved = snapshots.get(f'{index}:{key}', {})
-        if not custom_only or prefs.finetune_font_custom:
-            try:
-                font_style.points = points if prefs.finetune_font_custom else saved.get('points', points)
-            except Exception:
-                pass
-        if key in _TEXT_SHADOW_KEYS and (not custom_only or prefs.finetune_shadow_custom):
-            try:
-                font_style.shadow = shadow if prefs.finetune_shadow_custom else saved.get('shadow', shadow)
-            except Exception:
-                pass
+        try:
+            if font:
+                font_style.points = float(
+                    prefs.finetune_font_size if prefs.finetune_font_custom and not native
+                    else saved.get('points', prefs.finetune_font_size_def))
+            if shadow and key in _TEXT_SHADOW_KEYS:
+                font_style.shadow = int(
+                    prefs.finetune_text_shadow if prefs.finetune_shadow_custom and not native
+                    else saved.get('shadow', prefs.finetune_text_shadow_def))
+        except Exception:
+            continue
 
 
-@_guard_updates
-def _on_text_style_update(self, context):
-    """Live-apply the text-style controls; keep the fields in sync."""
+def apply_text_style(prefs=None, custom_only=False):
+    """Write the Finetune text-style values into preferences.ui_styles.
+
+    Custom on -> the chosen value is enforced. Custom off -> the snapshot is
+    written back, unless ``custom_only`` (palette applies) leaves it alone.
+    """
+    if prefs is None:
+        try:
+            prefs = bpy.context.preferences.addons[__package__].preferences
+        except Exception:
+            return
+    _write_text_styles(prefs,
+                       font=prefs.finetune_font_custom or not custom_only,
+                       shadow=prefs.finetune_shadow_custom or not custom_only)
+
+
+def adopt_native_text_styles(prefs):
+    """Blender just loaded a native theme, which resets the text styles too:
+    remember its values, then put still-enabled overrides back on top."""
+    global _suppress_text_style_update
+    picks = {name: getattr(prefs, name)
+             for toggle, name in (("finetune_font_custom", "finetune_font_size"),
+                                  ("finetune_shadow_custom", "finetune_text_shadow"))
+             if getattr(prefs, toggle)}
+    seed_text_style_defaults(font=True, shadow=True)
+    # Seeding shows the native values in the fields; keep the user's picks.
+    _suppress_text_style_update = True
+    try:
+        for name, value in picks.items():
+            setattr(prefs, name, value)
+    finally:
+        _suppress_text_style_update = False
+    apply_text_style(prefs, custom_only=True)
+
+
+def _update_text_style_group(prefs, font):
+    """Shared body of the font-size and shadow callbacks (one group only)."""
     global _suppress_text_style_update
     if _suppress_text_style_update:
         return
-    try:
-        prefs = context.preferences.addons[__package__].preferences
-    except Exception:
-        return
-
-    # With Custom off, show (and restore) Blender's own value.
-    _suppress_text_style_update = True
-    try:
-        if not prefs.finetune_font_custom:
-            prefs.finetune_font_size = prefs.finetune_font_size_def
-        if not prefs.finetune_shadow_custom:
-            prefs.finetune_text_shadow = prefs.finetune_text_shadow_def
-    except Exception:
-        pass
-    finally:
-        _suppress_text_style_update = False
-
-    apply_text_style(prefs)
-
+    toggle, active, value, default = (
+        ("finetune_font_custom", "font_override_active",
+         "finetune_font_size", "finetune_font_size_def") if font else
+        ("finetune_shadow_custom", "shadow_override_active",
+         "finetune_text_shadow", "finetune_text_shadow_def"))
+    custom = getattr(prefs, toggle)
+    if custom and not getattr(prefs, active):
+        # Just switched on: Blender still holds the user's own values, which
+        # may have changed since the last snapshot.
+        seed_text_style_defaults(font=font, shadow=not font)
+    if custom or getattr(prefs, active):
+        setattr(prefs, active, custom)
+        _write_text_styles(prefs, font=font, shadow=not font)
+    if not custom:
+        # With Custom off, show Blender's own value.
+        _suppress_text_style_update = True
+        try:
+            setattr(prefs, value, getattr(prefs, default))
+        finally:
+            _suppress_text_style_update = False
     _redraw_after_apply()
+
+
+@_guard_updates
+def _on_font_size_update(self, context):
+    """Live-apply the font size without touching the text shadow."""
+    _update_text_style_group(self, font=True)
+
+
+@_guard_updates
+def _on_text_shadow_update(self, context):
+    """Live-apply the text shadow without touching the font size."""
+    _update_text_style_group(self, font=False)
+
+
+# ----------------------------------------------------------------------
+# Finetune: what the user changed, and resetting it
+# ----------------------------------------------------------------------
+# UI Scale is left out on purpose: it is Blender's own Resolution Scale, not
+# part of how a palette looks.
+_FINETUNE_VALUES = (
+    "look_style", "accent_primary", "accent_secondary", "accent_tertiary",
+    "outline_color", "outline_color_2", "outline_color_3",
+    "finetune_roundness", "finetune_icon_border",
+    "finetune_background_type", "finetune_cam_passepartout",
+    "finetune_axis_x", "finetune_axis_y", "finetune_axis_z",
+    "finetune_object_selected", "finetune_active_object",
+    "finetune_edge_width", "finetune_vertex_size",
+    "finetune_facedot_size", "finetune_outline_width",
+    "finetune_playhead", "finetune_keyframe_selected",
+)
+# (toggle, value): the value only counts while its toggle is on; otherwise it
+# just mirrors the palette's own colour.
+_FINETUNE_OVERRIDES = tuple(
+    (f"finetune_{name}_custom", f"finetune_{value}") for name, value in (
+        ("bg_primary", "bg_primary"), ("bg_secondary", "bg_secondary"),
+        ("rows", "rows"), ("grid", "grid"),
+        ("font", "font_size"), ("shadow", "text_shadow"),
+        ("text", "text"), ("text_sel", "text_sel"),
+        ("gradient_a", "gradient_a"), ("gradient_b", "gradient_b")))
+
+
+def finetune_changes(prefs):
+    """JSON text of every Finetune setting the user changed ('' = none)."""
+    touched = touched_fields(prefs)
+    changes = {name: _plain_value(getattr(prefs, name)) for name in _FINETUNE_VALUES
+               if (name in touched if name in _FIELD_NAMES else not _is_default(prefs, name))}
+    for toggle, name in _FINETUNE_OVERRIDES:
+        if getattr(prefs, toggle):
+            changes[name] = _plain_value(getattr(prefs, name))
+    return json.dumps(changes, sort_keys=True) if changes else ""
+
+
+def reset_finetune(context):
+    """Put every Finetune setting (except UI Scale) back to its default."""
+    prefs = context.preferences.addons[__package__].preferences
+    with suspend_updates():
+        for name in _FINETUNE_VALUES:
+            prefs.property_unset(name)
+        for toggle, _name in _FINETUNE_OVERRIDES:
+            setattr(prefs, toggle, False)
+        prefs.finetune_touched = "[]"
+        # Switched-off swatches show the palette's colour, not the old pick.
+        for name in ("bg_primary", "bg_secondary", "gradient_a", "gradient_b"):
+            setattr(prefs, f"finetune_{name}", tuple(getattr(prefs, f"finetune_{name}_def")))
+    for font in (True, False):
+        _update_text_style_group(prefs, font=font)
+    if not _reapply_loaded_palette(context):
+        # Native theme: give back only the values Finetune had replaced.
+        write_theme_fields(context, prefs)
+        _restore_native_roundness(context, prefs)
+        prefs.native_roundness_snapshot = ""
+        _on_global_text_update(prefs, context)
+        _on_grid_color_update(prefs, context)
+        _on_rows_update(prefs, context)
+    schedule_save()
+
+
+# Kept by Reset Everything: one-time migration marker, the flag protecting the
+# "previous theme" snapshot (handled by the operator) and the open page.
+_RESET_KEEPS = {"rna_type", "name", "bl_idname", "migrated_from_legacy", "palette_applied", "ui_page"}
+
+
+def reset_all_settings(prefs):
+    """Return every add-on setting to what a fresh install has."""
+    with suspend_updates():
+        for rna in prefs.bl_rna.properties:
+            if rna.identifier not in _RESET_KEEPS and not rna.is_readonly:
+                prefs.property_unset(rna.identifier)
+        initialize_settings()
 
 
 class PaletteStudioPrefs(bpy.types.AddonPreferences):
     bl_idname = __package__
 
+    auto_save: BoolProperty(
+        name="Auto-Save Preferences",
+        description="Save a moment after every Palette Studio change. Blender saves all of "
+                    "its preferences together, so other unsaved preference changes are saved too",
+        default=True, update=_on_auto_save_update,
+    )
+
     look_style: EnumProperty(
         name="Look Style",
-        description="Surface treatment; preserves palette colors and custom overrides",
+        description=("Surface shading and corner roundness. Keeps palette and custom background "
+                     "colors, but sets Roundness; Default also resets the outline colors"),
         # Keep LAYERED=8, CARD=3, TINTED=13 and STUDIO=15 stable across upgrades;
         # removed IDs (0..2, 4..7, 9..12, 14, 16) migrate cleanly to Default.
         items=[('LAYERED', "Default", "Layered background, panel and control tones", 8),
@@ -1121,28 +1467,28 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
     # UI / get_enabled_sources() order: NvChad, iTerm2, base24, kitty, alacritty.
     source_nvchad: BoolProperty(
         name="NvChad base46",
-        description="Show ~105 themes from the NvChad base46 repository "
+        description="Show ~100 themes from the NvChad base46 repository "
                     "(fetched by Download Palettes)",
         default=False,
         update=_on_source_update,
     )
     source_iterm: BoolProperty(
         name="iTerm2-Color-Schemes",
-        description="Show ~250 schemes from the iTerm2-Color-Schemes repository "
+        description="Show ~630 schemes from the iTerm2-Color-Schemes repository "
                     "(fetched by Download Palettes)",
         default=True,
         update=_on_source_update,
     )
     source_base24: BoolProperty(
         name="base24",
-        description="Show ~230 schemes from the tinted-theming base24 repository "
+        description="Show ~210 schemes from the tinted-theming base24 repository "
                     "(fetched by Download Palettes)",
         default=False,
         update=_on_source_update,
     )
     source_kitty: BoolProperty(
         name="kitty-themes",
-        description="Show ~412 themes from the kovidgoyal/kitty-themes repository "
+        description="Show ~410 themes from the kovidgoyal/kitty-themes repository "
                     "(fetched by Download Palettes)",
         default=False,
         update=_on_source_update,
@@ -1296,6 +1642,33 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
         default="",
         options={'HIDDEN'},
     )
+    native_roundness_snapshot: StringProperty(
+        name="Native Roundness Snapshot",
+        description="Native roundness values replaced by the Roundness slider "
+                    "(no palette loaded), restored by Reset Finetune",
+        default="",
+        options={'HIDDEN'},
+    )
+    finetune_touched: StringProperty(
+        name="Changed Finetune Values",
+        description="Names of the sizes, icon border and passepartout settings the user set",
+        default="",
+        options={'HIDDEN'},
+    )
+    native_fields_snapshot: StringProperty(
+        name="Theme Values Snapshot",
+        description="The theme's own geometry sizes, icon border and passepartout, saved "
+                    "when the user changes them and restored by Reset Finetune",
+        default="",
+        options={'HIDDEN'},
+    )
+    native_rows_snapshot: StringProperty(
+        name="Native Rows Snapshot",
+        description="Native Outliner alternate-row colour saved while its override "
+                    "is on (no palette loaded), restored when it is turned off",
+        default="",
+        options={'HIDDEN'},
+    )
     palette_applied: BoolProperty(
         name="Palette Applied",
         description="A palette is currently applied to Blender's theme; the "
@@ -1312,6 +1685,13 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
     last_selected_theme_variant: StringProperty(
         name="Last Selected Palette Variant",
         description="Variant of the last selected palette, when applicable",
+        default="",
+        options={'HIDDEN'},
+    )
+    palette_session: StringProperty(
+        name="Palette Session",
+        description="The loaded palette with its edits and Quick Adjust values, "
+                    "restored after opening a file or restarting",
         default="",
         options={'HIDDEN'},
     )
@@ -1348,27 +1728,28 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
     # --- Finetune: 3D viewport geometry sizes ---
     finetune_edge_width: IntProperty(
         name="Edge Width",
-        description="Width of edges in the 3D viewport",
+        description="Width of edges in the 3D viewport and UV editor",
         default=1, min=1, max=32,
-        update=_on_finetune_update,
+        update=_field_update("finetune_edge_width"),
     )
     finetune_vertex_size: IntProperty(
         name="Vertex Size",
-        description="Size of vertices in the 3D viewport",
+        description="Size of vertices in the 3D viewport and UV editor. "
+                    "NURBS and Grease Pencil points stop growing at 10",
         default=3, min=1, max=32,
-        update=_on_finetune_update,
+        update=_field_update("finetune_vertex_size"),
     )
     finetune_facedot_size: IntProperty(
         name="Face Dot Size",
-        description="Size of face dots in the 3D viewport",
+        description="Size of face dots in the 3D viewport and UV editor",
         default=3, min=1, max=10,
-        update=_on_finetune_update,
+        update=_field_update("finetune_facedot_size"),
     )
     finetune_outline_width: IntProperty(
         name="Outline Width",
         description="Width of the selection outline in the 3D viewport",
         default=1, min=1, max=5,
-        update=_on_finetune_update,
+        update=_field_update("finetune_outline_width"),
     )
     finetune_roundness: FloatProperty(
         name="Border Radius",
@@ -1378,6 +1759,35 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
         subtype='FACTOR',
         update=_on_roundness_update,
     )
+    finetune_icon_border: FloatProperty(
+        name="Icon Border",
+        description="Strength of the border around icons, which helps them stand out "
+                    "(Themes > User Interface > Icons > Icon Border)",
+        default=0.0, min=0.0, max=1.0,
+        subtype='FACTOR',
+        update=_field_update("finetune_icon_border"),
+    )
+
+    # --- Finetune: Outliner alternate rows ---
+    finetune_rows_custom: BoolProperty(
+        name="Custom Alternate Rows",
+        description="Override the color of every other row in the Outliner "
+                    "(Themes > Outliner > Alternate Rows)",
+        default=False,
+        update=_on_rows_update,
+    )
+    finetune_rows: FloatVectorProperty(
+        name="Alternate Rows",
+        description="Color of every other row in the Outliner; lower alpha is subtler",
+        subtype='COLOR', size=4, min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 0.05),
+        update=_on_rows_update,
+    )
+    finetune_rows_def: FloatVectorProperty(
+        name="Default Alternate Rows",
+        subtype='COLOR', size=4, min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 0.05), options={'HIDDEN'},
+    )
 
     # --- Finetune: Text Style (Themes > User Interface > Text Style) ---
     # Stored in preferences.ui_styles, not in the Theme, hence the Custom
@@ -1386,13 +1796,13 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
         name="Custom Font Size",
         description="Override the font size for Panel Title, Widget and Tooltip text",
         default=False,
-        update=_on_text_style_update,
+        update=_on_font_size_update,
     )
     finetune_font_size: FloatProperty(
         name="Font Size",
         description="Font size for Panel Title, Widget and Tooltip text",
         default=11.0, min=6.0, max=32.0,
-        update=_on_text_style_update,
+        update=_on_font_size_update,
     )
     finetune_font_size_def: FloatProperty(
         name="Default Font Size",
@@ -1402,19 +1812,22 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
         name="Custom Text Shadow",
         description="Override the text shadow size for Widget and Tooltip text",
         default=False,
-        update=_on_text_style_update,
+        update=_on_text_shadow_update,
     )
     finetune_text_shadow: IntProperty(
         name="Text Shadow",
         description="Text shadow size for Widget and Tooltip text",
         default=1, min=0, max=6,
-        update=_on_text_style_update,
+        update=_on_text_shadow_update,
     )
     finetune_text_shadow_def: IntProperty(
         name="Default Text Shadow",
         default=1, min=0, max=6,
     )
 
+    # Hidden: the override is currently written to Blender's text styles.
+    font_override_active: BoolProperty(default=False, options={'HIDDEN'})
+    shadow_override_active: BoolProperty(default=False, options={'HIDDEN'})
     finetune_text_style_defaults: StringProperty(
         name="Original Text Styles",
         description="Per-style font and shadow snapshots for restoring native settings",
@@ -1491,7 +1904,7 @@ class PaletteStudioPrefs(bpy.types.AddonPreferences):
                      "palette changes (Themes > 3D Viewport > Camera > Passepartout)"),
         subtype='COLOR', size=3, min=0.0, max=1.0,
         default=(0.0, 0.0, 0.0),
-        update=_on_cam_passepartout_update,
+        update=_field_update("finetune_cam_passepartout"),
     )
 
     # Set once the Finetune colour properties have been migrated from the old
@@ -1900,8 +2313,10 @@ def _draw_appearance(layout, prefs, context):
         _draw_group(box, "Surfaces", 'SHADING_RENDERED')
         _draw_override(box, prefs, "finetune_bg_primary_custom", "finetune_bg_primary", "Background 1")
         _draw_override(box, prefs, "finetune_bg_secondary_custom", "finetune_bg_secondary", "Background 2")
+        _draw_override(box, prefs, "finetune_rows_custom", "finetune_rows", "Alt. Rows")
         col = _draw_group(box, "Shape & Scale", 'PREFERENCES')
         col.prop(prefs, "finetune_roundness", text="Roundness", slider=True)
+        col.prop(prefs, "finetune_icon_border", text="Icon Border", slider=True)
         col.prop(prefs, "finetune_ui_scale", text="UI Scale", slider=True)
 
     box = prefs._draw_section_header(layout, "show_ft_fonts", "Fonts & Text", 'FONT_DATA')
@@ -1946,6 +2361,11 @@ def _draw_appearance(layout, prefs, context):
         col.prop(prefs, "finetune_playhead", text="Playhead")
         col.prop(prefs, "finetune_keyframe_selected", text="Selected Keys")
 
+    layout.separator()
+    row = layout.row()
+    row.enabled = bool(finetune_changes(prefs))
+    row.operator("palette_studio.reset_finetune", text="Reset Finetune", icon='LOOP_BACK')
+
 
 def _draw_configure(layout, prefs, context):
     box = prefs._draw_section_header(layout, "show_sources", "Sources", 'IMPORT')
@@ -1960,14 +2380,14 @@ def _draw_configure(layout, prefs, context):
 
     layout.separator()
     library = layout.column()
-    from . import download_job
+    from . import download_job, repo
     running = download_job.is_running()
     row = library.row()
     row.scale_y = 1.4
     row.enabled = not running
     row.operator("palette_studio.refresh_repo", text="Download Palettes", icon='IMPORT')
     row = library.row()
-    row.enabled = not running and (prefs.themes_loaded
+    row.enabled = not running and (prefs.themes_loaded or repo.clear_incomplete
                                   or bool(context.window_manager.palette_studio_themes))
     row.operator("palette_studio.unload_themes", text="Unload Palettes", icon='TRASH')
     _draw_download_status(library)
@@ -1982,6 +2402,12 @@ def _draw_configure(layout, prefs, context):
                      text="Restore Previous Theme", icon='RECOVER_LAST')
         box.label(text="Or return Blender to its own default colors.")
         box.operator("palette_studio.restore_theme", text="Restore Blender Theme", icon='LOOP_BACK')
+
+    layout.separator()
+    layout.prop(prefs, "auto_save")
+    row = layout.row()
+    row.enabled = not running
+    row.operator("palette_studio.reset_everything", text="Reset Everything", icon='TRASH')
 
 
 def _draw_presets(layout, prefs, context):
@@ -1999,8 +2425,9 @@ def _draw_presets(layout, prefs, context):
 
 def draw_sections(layout, prefs, context):
     """Complete task-based workspace shared by Preferences and the N-panel."""
-    from . import _ensure_theme_list
+    from . import _ensure_theme_list, _watch_theme_reset
     _ensure_theme_list(context)
+    _watch_theme_reset(None, context)
     layout.use_property_decorate = False
 
     _draw_hero(layout, prefs, context)
@@ -2014,9 +2441,6 @@ def draw_sections(layout, prefs, context):
         _draw_presets(layout, prefs, context)
 
     layout.separator()
-    footer = layout.row()
-    footer.scale_y = 1.3
-    footer.operator("wm.save_userpref", text="Save Preferences", icon='FILE_TICK')
     note = layout.column(align=True)
     note.enabled = False
     from . import repo
@@ -2047,6 +2471,10 @@ def initialize_settings():
         migrate_finetune_colors_to_linear(
             bpy.context.preferences.addons[__package__].preferences)
         seed_text_style_defaults()
+        prefs.font_override_active = prefs.finetune_font_custom
+        prefs.shadow_override_active = prefs.finetune_shadow_custom
+        _migrate_touched_fields(prefs)
+        show_theme_fields(bpy.context, prefs)
 
 
 def unregister():

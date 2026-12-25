@@ -62,6 +62,7 @@ from . import (
     popular,
     prefs,
     palette_slots,
+    look_styles,
     download_job,
 )
 
@@ -71,6 +72,7 @@ if _needs_reload:
     color_roles = importlib.reload(color_roles)
     iterm_parser = importlib.reload(iterm_parser)
     blender_theme_map = importlib.reload(blender_theme_map)
+    look_styles = importlib.reload(look_styles)
     apply = importlib.reload(apply)
     repo = importlib.reload(repo)
     popular = importlib.reload(popular)
@@ -343,6 +345,75 @@ def _populate_palette_from_theme(wm, palette_theme):
 
     wm.palette_studio_palette_loaded = True
     wm.palette_studio_palette_theme_name = palette_theme.get("name", "Unknown")
+    _store_palette_session(wm)
+
+
+_QUICK_ADJUST_PROPS = ("palette_quick_hue", "palette_quick_sat",
+                       "palette_quick_val", "palette_quick_alpha")
+
+
+def _store_palette_session(wm):
+    """Remember the loaded palette with its edits in the add-on preferences.
+
+    WindowManager properties are lost on File > New / Open and on restart, while
+    Blender keeps showing the edited theme. Saved alongside that theme, so both
+    are kept or discarded together.
+    """
+    try:
+        addon_prefs = bpy.context.preferences.addons[__package__].preferences
+        addon_prefs.palette_session = json.dumps({
+            "name": wm.palette_studio_palette_theme_name,
+            "quick": [getattr(wm, prop) for prop in _QUICK_ADJUST_PROPS],
+            "slots": {item.slot_id: {
+                "color": list(item.color),
+                "orig": [item.orig_r, item.orig_g, item.orig_b],
+                "enabled": item.enabled,
+                "missing": item.source_missing,
+            } for item in wm.palette_studio_palette},
+        })
+    except Exception:
+        traceback.print_exc()
+
+
+def _restore_palette_session(wm):
+    """Refill the Palette Editor from the saved session; never touches the theme."""
+    try:
+        addon_prefs = bpy.context.preferences.addons[__package__].preferences
+        if not addon_prefs.palette_session:
+            return False
+        # Read everything first: a damaged value must not leave half a palette.
+        data = json.loads(addon_prefs.palette_session)
+        name = str(data["name"])
+        quick = [float(value) for value in data["quick"]]
+        slots = []
+        for slot_id, label in PALETTE_SLOTS:
+            saved = data["slots"][slot_id]
+            color, orig = ([float(c) for c in saved[key]] for key in ("color", "orig"))
+            if len(color) != 3 or len(orig) != 3:
+                raise ValueError("invalid colour")
+            slots.append((slot_id, label, color, orig,
+                          bool(saved["enabled"]), bool(saved["missing"])))
+        if len(quick) != len(_QUICK_ADJUST_PROPS):
+            raise ValueError("invalid Quick Adjust values")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+    # Flag off while filling, so the update callbacks cannot queue an apply.
+    wm.palette_studio_palette_loaded = False
+    wm.palette_studio_palette.clear()
+    for slot_id, label, color, orig, enabled, missing in slots:
+        item = wm.palette_studio_palette.add()
+        item.slot_id = slot_id
+        item.label = label
+        item.source_missing = missing
+        _set_palette_color(item, color)
+        item.orig_r, item.orig_g, item.orig_b = orig
+        item.enabled = enabled
+    for prop, value in zip(_QUICK_ADJUST_PROPS, quick):
+        setattr(wm, prop, value)
+    wm.palette_studio_palette_theme_name = name
+    wm.palette_studio_palette_loaded = True
+    return True
 
 
 # Finetune palette colours: (theme key consumed by build_palette, preference).
@@ -606,6 +677,7 @@ class PALETTE_STUDIO_OT_refresh_repo(Operator):
                 if query:
                     themes = repo.search_themes(query, themes)
                 _populate_theme_list(wm, themes)
+                prefs.schedule_save()
                 prefs._redraw_after_apply()
             except Exception:
                 traceback.print_exc()
@@ -628,6 +700,30 @@ class PALETTE_STUDIO_OT_refresh_repo(Operator):
         return {'FINISHED'}
 
 
+def _unload_library(context):
+    """Empty the browser and delete the downloads; returns how many items stayed."""
+    global _theme_list_initialized
+    _theme_list_initialized = True
+    if bpy.app.timers.is_registered(_restore_theme_list):
+        bpy.app.timers.unregister(_restore_theme_list)
+    wm = context.window_manager
+
+    # Flag first so the search/sort callbacks don't repopulate the list
+    # from an index we are about to delete.
+    context.preferences.addons[__package__].preferences.themes_loaded = False
+    _removed, failed = repo.clear_cache()
+
+    wm.palette_studio_theme_search = ""
+    wm.palette_studio_themes.clear()
+    wm.palette_studio_theme_active = -1
+    wm.palette_studio_theme_count = 0
+    prefs.schedule_save()
+    return failed
+
+
+_UNLOAD_FAILED = "Some downloaded files could not be deleted. Try Unload again."
+
+
 class PALETTE_STUDIO_OT_unload_themes(Operator):
     """Unload the theme list and delete downloaded theme files"""
     bl_idname = "palette_studio.unload_themes"
@@ -648,28 +744,66 @@ class PALETTE_STUDIO_OT_unload_themes(Operator):
         if download_job.is_running():
             self.report({'WARNING'}, "Cancel the refresh and wait for it to finish before unloading")
             return {'CANCELLED'}
-        global _theme_list_initialized
-        _theme_list_initialized = True
-        if bpy.app.timers.is_registered(_restore_theme_list):
-            bpy.app.timers.unregister(_restore_theme_list)
-        addon_prefs = context.preferences.addons[__package__].preferences
-        wm = context.window_manager
-
-        # Flag first so the search/sort callbacks don't repopulate the list
-        # from an index we are about to delete.
-        addon_prefs.themes_loaded = False
-
-        removed = repo.clear_cache()
-
-        wm.palette_studio_theme_search = ""
-        wm.palette_studio_themes.clear()
-        wm.palette_studio_theme_active = -1
-        wm.palette_studio_theme_count = 0
-
-        if removed:
-            self.report({'INFO'}, "Themes unloaded and downloads deleted")
+        if _unload_library(context):
+            download_job.set_message(_UNLOAD_FAILED, failed=True)
+            self.report({'WARNING'}, _UNLOAD_FAILED)
         else:
-            self.report({'INFO'}, "Themes unloaded")
+            message = "Downloads removed. Your current theme is kept."
+            download_job.set_message(message)
+            self.report({'INFO'}, message)
+        prefs._redraw_after_apply()
+        return {'FINISHED'}
+
+
+class PALETTE_STUDIO_OT_reset_everything(Operator):
+    """Delete the downloaded palettes and return all Palette Studio settings to default"""
+    bl_idname = "palette_studio.reset_everything"
+    bl_label = "Reset Everything"
+    bl_options = {'REGISTER'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event,
+            title="Reset Everything?",
+            message="Deletes downloaded palettes, favourites and all Palette Studio settings. "
+                    "Finetune changes are removed from the current theme. Its palette colors "
+                    "and your saved presets are kept. This cannot be undone.",
+            confirm_text="Reset Everything",
+            icon='WARNING',
+        )
+
+    def execute(self, context):
+        if download_job.is_running():
+            self.report({'WARNING'}, "Cancel the download and wait for it to finish first")
+            return {'CANCELLED'}
+        cancel_live_apply()
+        addon_prefs = context.preferences.addons[__package__].preferences
+        # First, while the palette is still loaded: fonts and overrides go back.
+        prefs.reset_finetune(context)
+        # Blender still shows the palette's colours afterwards, so the saved
+        # "previous theme" must not be replaced by them on the next apply.
+        applied = addon_prefs.palette_applied
+        detach_loaded_palette(context)
+        failed = _unload_library(context)
+        prefs.reset_all_settings(addon_prefs)
+        addon_prefs.palette_applied = applied
+        prefs.schedule_save(force=True)
+        message = _UNLOAD_FAILED if failed else "Palette Studio was reset."
+        download_job.set_message(message, failed=bool(failed))
+        self.report({'WARNING' if failed else 'INFO'}, message)
+        prefs._redraw_after_apply()
+        return {'FINISHED'}
+
+
+class PALETTE_STUDIO_OT_reset_finetune(Operator):
+    """Return every Finetune setting except UI Scale to its default"""
+    bl_idname = "palette_studio.reset_finetune"
+    bl_label = "Reset Finetune"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        prefs.reset_finetune(context)
+        self.report({'INFO'}, "Finetune reset")
         return {'FINISHED'}
 
 
@@ -694,7 +828,7 @@ class PALETTE_STUDIO_OT_load_palette(Operator):
             palette_theme = _parse_theme_item(theme_item)
             _snapshot_before_first_apply(context)
             _populate_palette_from_theme(wm, palette_theme)
-            if not prefs._reapply_loaded_palette(context, reset_axes=True):
+            if not prefs._reapply_loaded_palette(context):
                 raise RuntimeError("Could not apply the reloaded palette")
             self.report({'INFO'}, f"Loaded palette: {theme_item.name}")
         except Exception as e:
@@ -785,7 +919,8 @@ def _save_theme_preset(context, name, existing_path=None):
         os.replace(pending_path, target)
         published = True
         theme.filepath = target
-        bpy.types.USERPREF_MT_interface_theme_presets.bl_label = bpy.path.display_name(filename)
+        # Blender's Remove button finds the file by this label, not title-cased.
+        menu.bl_label = bpy.path.display_name(os.path.basename(target), title_case=False)
         return target
     finally:
         if not published:
@@ -905,11 +1040,11 @@ class PALETTE_STUDIO_OT_reset_palette(Operator):
         wm.palette_quick_val = 1.0
         wm.palette_quick_alpha = 1.0
 
-        # The interface scale goes back to the value Blender had on load.
-        prefs.restore_ui_scale_default()
-
         self.report({'INFO'}, "Palette reset to original")
         return {'FINISHED'}
+
+
+_keep_roundness = False
 
 
 def detach_loaded_palette(context):
@@ -929,31 +1064,46 @@ def detach_loaded_palette(context):
     # ...and its own text/grid colours: saved native snapshots are stale.
     addon_prefs.native_text_snapshot = ''
     addon_prefs.native_grid_snapshot = ''
+    addon_prefs.native_rows_snapshot = ''
+    addon_prefs.native_fields_snapshot = ''
+    # Roundness set on a native theme stays on for the next one, like the sizes.
+    global _keep_roundness
+    _keep_roundness = _keep_roundness or bool(addon_prefs.native_roundness_snapshot)
+    addon_prefs.native_roundness_snapshot = ''
     addon_prefs.palette_applied = False
+    addon_prefs.palette_session = ''
+    prefs.schedule_save()
     _suppress_theme_selection = True
     try:
         wm.palette_studio_theme_active = -1
     finally:
         _suppress_theme_selection = False
-    # A Text/Grid override that is still switched on keeps applying to the
+    # A Text/Grid/Font override that is still switched on keeps applying to the
     # new native theme. The preset loads after this reset hook, so wait a tick.
-    if (addon_prefs.finetune_text_custom or addon_prefs.finetune_text_sel_custom
-            or addon_prefs.finetune_grid_custom):
-        if not bpy.app.timers.is_registered(_refresh_native_overrides):
-            bpy.app.timers.register(_refresh_native_overrides, first_interval=0.0)
+    if not bpy.app.timers.is_registered(_refresh_native_overrides):
+        bpy.app.timers.register(_refresh_native_overrides, first_interval=0.0, persistent=True)
 
 
 def _refresh_native_overrides():
     """Re-apply still-enabled global overrides to a native theme (one-shot)."""
+    global _keep_roundness
+    keep_roundness, _keep_roundness = _keep_roundness, False
     try:
         context = bpy.context
         addon_prefs = context.preferences.addons[__package__].preferences
         if context.window_manager.palette_studio_palette_loaded:
             return None
+        prefs.adopt_native_text_styles(addon_prefs)
+        prefs.write_theme_fields(context, addon_prefs)
+        if keep_roundness:
+            prefs.write_roundness(context, addon_prefs)
+        prefs._redraw_after_apply()
         if addon_prefs.finetune_text_custom or addon_prefs.finetune_text_sel_custom:
             prefs._on_global_text_update(addon_prefs, context)
         if addon_prefs.finetune_grid_custom:
             prefs._on_grid_color_update(addon_prefs, context)
+        if addon_prefs.finetune_rows_custom:
+            prefs._on_rows_update(addon_prefs, context)
     except Exception:
         traceback.print_exc()
     return None
@@ -987,6 +1137,37 @@ def _remove_native_theme_hook():
             del menu.reset_cb
         else:
             menu.reset_cb = staticmethod(_native_reset_previous)
+
+
+# Blender's own Reset button and Remove Preset reset the theme without calling
+# the hook above. Both are listed in ``wm.operators`` once they have run, and
+# Blender redraws afterwards, so drawing is where they are noticed.
+_THEME_RESET_OPERATORS = {"PREFERENCES_OT_reset_default_theme",
+                          "WM_OT_interface_theme_preset_remove"}
+_seen_theme_resets = set()
+
+
+def _theme_resets(context):
+    return {op.as_pointer() for op in context.window_manager.operators
+            if op.bl_idname in _THEME_RESET_OPERATORS}
+
+
+def _watch_theme_reset(_self, context):
+    """Draw callback: queue one detach after a reset by Blender itself."""
+    global _seen_theme_resets
+    resets = _theme_resets(context)
+    if resets - _seen_theme_resets and not bpy.app.timers.is_registered(_after_theme_reset):
+        bpy.app.timers.register(_after_theme_reset, first_interval=0.0, persistent=True)
+    _seen_theme_resets = resets
+
+
+def _after_theme_reset():
+    try:
+        detach_loaded_palette(bpy.context)
+        prefs._redraw_after_apply()
+    except Exception:
+        traceback.print_exc()
+    return None
 
 
 # ------------------------------------------------------------------
@@ -1098,7 +1279,8 @@ class PALETTE_STUDIO_OT_restore_previous_theme(Operator):
         # Show the preset name the user had, not our private snapshot file.
         context.preferences.themes[0].filepath = original
         menu = getattr(bpy.types, _THEME_PRESET_MENU)
-        menu.bl_label = bpy.path.display_name(os.path.basename(original)) if original else "Presets"
+        menu.bl_label = (bpy.path.display_name(os.path.basename(original), title_case=False)
+                         if original else "Presets")
         prefs._redraw_after_apply()
         self.report({'INFO'}, "Previous theme restored")
         return {'FINISHED'}
@@ -1191,7 +1373,7 @@ class PALETTE_STUDIO_OT_sync_noctalia(Operator):
                 palette_theme = iterm_parser.parse_theme_file(path, variant)
                 palette_theme["name"] = "%s (%s)" % (name, variant.capitalize())
             addon_prefs = context.preferences.addons[__package__].preferences
-            _apply_accent_overrides(palette_theme, addon_prefs)
+            _apply_accent_overrides(palette_theme, addon_prefs, reset_axes=False)
             palette = blender_theme_map.build_palette(palette_theme)
             _snapshot_before_first_apply(context)
             apply.apply_theme_to_blender(palette)
@@ -1209,6 +1391,7 @@ class PALETTE_STUDIO_OT_sync_noctalia(Operator):
                 wm.palette_studio_theme_active = -1
             finally:
                 _suppress_theme_selection = False
+            prefs.schedule_save()
         except Exception as e:  # noqa: BLE001 - report anything, never crash
             self.report({'ERROR'}, f"Sync failed: {e}")
             return {'CANCELLED'}
@@ -1267,6 +1450,7 @@ class PALETTE_STUDIO_OT_toggle_favourite(Operator):
             favorite_paths.add(key)
             message = "Added to favourites"
         prefs.favorite_theme_paths = json.dumps(sorted(favorite_paths))
+        prefs_module.schedule_save()
 
         # List rebuilding preserves the path/variant without reapplying it.
         _on_theme_search_update(self, context)
@@ -1336,14 +1520,11 @@ class PALETTE_STUDIO_UL_theme_list(UIList):
         action.theme_variant = item.variant
         if self.layout_type == 'GRID':
             return
-        # Keep names readable at sidebar widths. Full source metadata lives
-        # in the selected-palette card rather than competing with every name.
-        split = row.split(factor=0.82)
-        split.label(text=item.name)
-        tag = split.row()
-        tag.alignment = 'RIGHT'
-        tag.enabled = False
-        tag.label(text="Dark" if item.dark else "Light")
+        source = repo.SOURCE_LABELS.get(item.source)
+        row.label(text=f"{item.name} ({source})" if source else item.name)
+        if not item.dark:
+            # An icon instead of a word leaves the source name readable.
+            row.label(text="", icon='LIGHT_SUN')
 
 
 # =========================================================================
@@ -1378,6 +1559,8 @@ classes = (
     PALETTE_STUDIO_PaletteColor,
     PALETTE_STUDIO_OT_refresh_repo,
     PALETTE_STUDIO_OT_unload_themes,
+    PALETTE_STUDIO_OT_reset_everything,
+    PALETTE_STUDIO_OT_reset_finetune,
     PALETTE_STUDIO_OT_load_palette,
     PALETTE_STUDIO_OT_save_theme,
     PALETTE_STUDIO_OT_reset_palette,
@@ -1475,9 +1658,8 @@ def _on_theme_active_update(self, context):
     Selecting a theme in the Palette Browser is the apply action: the browser
     has no Apply button, only Reset. The Palette Editor is refilled from the
     same parsed theme so the slots always match what was just applied.
-    Nothing is written to disk here - the live theme
-    (`preferences.themes[0]`) is mutated in memory until the user saves
-    preferences or stores a preset.
+    The live theme (`preferences.themes[0]`) is changed in memory here;
+    auto-save writes the preferences shortly afterwards.
     """
     if _suppress_theme_selection or prefs.updates_suspended():
         return
@@ -1498,7 +1680,8 @@ def _on_theme_active_update(self, context):
         from . import iterm_parser, blender_theme_map, apply
 
         palette_theme = _parse_theme_item(theme_item)
-        _apply_accent_overrides(palette_theme, addon_prefs)
+        # Finetune settings, axis picks included, stay until the user resets them.
+        _apply_accent_overrides(palette_theme, addon_prefs, reset_axes=False)
         palette = blender_theme_map.build_palette(palette_theme)
         _snapshot_before_first_apply(context)
         apply.apply_theme_to_blender(palette)
@@ -1511,7 +1694,8 @@ def _on_theme_active_update(self, context):
         addon_prefs.last_selected_theme_path = theme_item.path
         addon_prefs.last_selected_theme_variant = theme_item.variant
         wm.palette_studio_last_error = ""
-        # No XML export, no save - the selection itself is the apply.
+        prefs.schedule_save()
+        # No XML export - the selection itself is the apply.
     except Exception as ex:
         # Keep browsing usable, but tell the user (update callbacks cannot
         # report): the hero card shows this until the next successful apply.
@@ -1645,6 +1829,10 @@ def _populate_theme_list(wm, themes_list, sort_mode=None, filter_mode=None):
         favorite_paths = set()
 
     themes_list = _filter_by_sources(themes_list)
+    # Of identical copies, show the selected one, else a favourite.
+    themes_list = repo.hide_exact_copies(themes_list, lambda t: (
+        t["path"] == last_path and t.get("variant", "") == last_variant,
+        prefs.is_favorite(t["path"], t.get("variant", ""), favorite_paths)))
     themes_list = _filter_themes(themes_list, filter_mode)
     themes_list = _sort_themes(themes_list, sort_mode, favorite_paths)
 
@@ -1708,7 +1896,13 @@ def _restore_theme_list_now(context):
     _theme_list_initialized = True
 
     wm = getattr(context, "window_manager", None)
-    if wm is None or len(wm.palette_studio_themes) > 0 or _ensuring_theme_list:
+    if wm is None or _ensuring_theme_list:
+        return
+    # Bring the Palette Editor back first, with unsaved edits. This needs no
+    # library, so it also covers a palette synced from Noctalia.
+    if not wm.palette_studio_palette_loaded:
+        _restore_palette_session(wm)
+    if len(wm.palette_studio_themes) > 0:
         return
 
     try:
@@ -1740,8 +1934,8 @@ def _restore_theme_list_now(context):
 
         _populate_theme_list(wm, themes)
 
-        # Bring the Palette Editor back with the remembered selection, but do
-        # not re-apply the theme: the saved Blender appearance still wins.
+        # No saved session (preferences from before 1.3.2): use the remembered
+        # selection, but do not re-apply the theme; its saved look still wins.
         index = wm.palette_studio_theme_active
         if index >= 0 and not wm.palette_studio_palette_loaded:
             item = wm.palette_studio_themes[index]
@@ -1822,6 +2016,26 @@ def _migrate_legacy_preferences():
         break
 
 
+def _update_stored_paths():
+    """After a Blender upgrade, point saved paths at this version's cache."""
+    addon_prefs = _current_addon_prefs()
+    if addon_prefs is None:
+        return
+    try:
+        cache_dir = repo.get_cache_dir()
+        path = repo.current_cache_path(addon_prefs.last_selected_theme_path, cache_dir)
+        if path != addon_prefs.last_selected_theme_path:
+            addon_prefs.last_selected_theme_path = path
+        stored = json.loads(addon_prefs.favorite_theme_paths or '[]')
+        updated = sorted({repo.current_cache_path(key, cache_dir)
+                          for key in stored if isinstance(key, str) and key})
+        if updated != stored:
+            addon_prefs.favorite_theme_paths = json.dumps(updated)
+        repo.update_index_paths(cache_dir)
+    except Exception:
+        traceback.print_exc()
+
+
 def register():
     from . import prefs
 
@@ -1844,7 +2058,7 @@ def register():
     )
     bpy.types.WindowManager.palette_studio_theme_search = StringProperty(
         name="Search", default="",
-        description="Filter themes by name (fuzzy match)",
+        description="Filter themes by name",
         update=_on_theme_search_update,
     )
     bpy.types.WindowManager.palette_studio_theme_count = IntProperty(default=0)
@@ -1887,8 +2101,12 @@ def register():
 
     with prefs.suspend_updates():
         _migrate_legacy_preferences()
+        _update_stored_paths()
         prefs.initialize_settings()
     _install_native_theme_hook()
+    global _seen_theme_resets
+    _seen_theme_resets = _theme_resets(bpy.context)
+    bpy.types.USERPREF_PT_theme.append(_watch_theme_reset)
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)
     # The Cancel button can be drawn for a child that outlived a disable.
@@ -1902,11 +2120,13 @@ def unregister():
     _theme_list_initialized = False
     # Pending callbacks must not fire into a half-removed add-on.
     _remove_native_theme_hook()
+    bpy.types.USERPREF_PT_theme.remove(_watch_theme_reset)
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     download_job.shutdown()
     cancel_live_apply()
-    for timer in (_restore_theme_list, _refresh_native_overrides):
+    prefs.cancel_save()
+    for timer in (_restore_theme_list, _refresh_native_overrides, _after_theme_reset):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
 

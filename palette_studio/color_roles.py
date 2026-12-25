@@ -40,7 +40,8 @@ Slots
     default slot when no pick is set.
 ``"bg_primary"``, ``"bg_secondary"``, ``"outline_color"``, ``"outline_color_2"``, ``"outline_color_3"``
     The User Interface colour roles from Finetune. The three outline roles are
-    slot dropdowns (defaults ``ansi_8``, ``bg`` and ``ansi_8``);
+    slot dropdowns (all default to ``bg``; without preferences the chains in
+    ``SLOT_CHAINS`` apply);
     ``bg_primary`` and ``bg_secondary`` are manual colour overrides that
     ``__init__._apply_accent_overrides()`` writes only while their Finetune
     toggle is on, so both fall through to the palette's own background until
@@ -66,8 +67,8 @@ Adding / changing a role
 3. Consume it in ``apply.py`` with ``_set_color`` / ``_try_set``.
 
 Known finetune candidates (deliberate consequences of using exact colours):
-text-on-accent roles all resolve to ``fg``, so a theme whose ``fg`` is dim next
-to a mid-tone accent can be hard to read; the dopesheet/timeline current-frame
+text-on-accent roles all resolve to ``fg``; ``apply.readable_on()`` swaps in
+another palette colour for selected widget text that would be unreadable; the dopesheet/timeline current-frame
 ruler keeps ANSI 0 black; the camera passepartout is a persistent Finetune
 pick (default #000000) that does not follow the palette, and
 ``grid_line`` / ``wire_color`` stay pinned to ANSI 8 so line work never

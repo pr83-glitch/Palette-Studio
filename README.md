@@ -23,7 +23,8 @@ Palette Studio downloads popular color schemes such as Tokyo Night, Catppuccin, 
 1. Open the sidebar in the 3D Viewport (<kbd>N</kbd>) and switch to the **Palette Studio** tab.
 2. In **Settings**, click **Download Palettes**. The list is cached, so this is only needed once, or when you enable more sources.
 3. In **Browse**, select a theme to apply it.
-4. Click **Save Preferences** to keep the result after restarting Blender.
+
+Changes are saved automatically, so they are still there after a restart.
 
 Downloading requires **Allow Online Access** (**Edit > Preferences > System > Network**).
 
@@ -34,7 +35,7 @@ The same controls are also available in **Edit > Preferences > Add-ons > Palette
 ## Features
 
 ### Browse
-- Search, filter by **Dark** / **Light**, and sort the list.
+- Search, filter by **Dark** / **Light**, and sort the list. Each theme shows its source in brackets, light themes have a sun icon, and exact copies are listed once.
 - Mark favorites with the star icon; **Favorites First** sorting keeps them at the top.
 - The shuffle button applies a random theme from the current list, for when 1000+ options is somehow not enough choice.
 - **Blender Presets** gives access to Blender's built-in theme presets.
@@ -58,22 +59,28 @@ The same controls are also available in **Edit > Preferences > Add-ons > Palette
 | **Tinted** | Round corners and a subtle tint from the Primary accent color |
 
 Additional settings:
-- **Interface:** accent colors, outline colors, custom panel and widget backgrounds, corner roundness and UI scale.
+- **Interface:** accent colors, outline colors, custom panel and widget backgrounds, Outliner alternate rows, corner roundness, icon border and UI scale.
 - **Fonts & Text:** interface font, text and selected-text colors, font size and text shadow.
 - **Viewport:** background type (single color, gradient or vignette) and colors, axis colors, selected/active object colors, edge and vertex display sizes, grid color and camera passepartout.
 - **Animation:** playhead and selected keyframe colors.
 
-Custom colors you set here take priority over both the theme and the Look Style. Your picks always win.
+Custom colors you switch on here take priority over both the theme and the Look Style. A few settings follow other choices: picking a Look Style sets the roundness (**Default** also resets the outline colors).
+
+These settings stay when you pick another palette. Display sizes, icon border and camera passepartout you changed also stay on Blender's own themes. Display sizes show the current theme's own values until you change them. **Reset Finetune** at the bottom of the page returns them all to default, except the UI scale and interface font.
 
 ### Settings
 - **Sources:** choose which theme collections to download. Once downloaded, the switches also act as filters.
 - **Download Palettes** / **Unload Palettes:** fetch the list, or remove it along with the downloaded files.
+- **Auto-Save Preferences:** on by default. Blender saves all of its preferences together, so this also saves other preference changes you made.
+- **Reset Everything:** deletes the downloads, favorites and all Palette Studio settings after a confirmation. Your palette colors and saved presets stay, but Finetune changes are removed from the current theme.
 - **noctalia sync:** applies the colors currently used by the [Noctalia](https://github.com/noctalia-dev) shell on Linux, including wallpaper-generated ones. This option is for the 3 other Noctalia users like me lol.
 - **Blender Theme:** **Restore Previous Theme** returns to the theme you used before Palette Studio; **Restore Blender Theme** returns to Blender's default theme.
 
 ---
 
 ## Theme sources
+
+The two default sources give you over 800 palettes; enabling all of them gives you over 1700.
 
 - [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (enabled by default)
 - [Noctalia community palettes](https://github.com/noctalia-dev/community-palettes) (enabled by default; also lists local schemes from `~/.config/noctalia/colorschemes`)

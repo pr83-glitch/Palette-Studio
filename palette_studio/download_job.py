@@ -314,6 +314,13 @@ def status_message():
     return _state.get("message") or ""
 
 
+def set_message(message, failed=False):
+    """Replace the last download's result line (after Unload / Reset)."""
+    if _state.get("process") is None:
+        _state["message"] = message
+        _state["result"] = {"status": "error"} if failed else None
+
+
 def result():
     """The finished job's result dict, or None while idle/running."""
     return _state.get("result")

@@ -146,6 +146,49 @@ def _rgba(color, alpha=None):
     return (color[0], color[1], color[2], base)
 
 
+def _contrast(a, b):
+    """WCAG contrast ratio between two sRGB colours (alpha ignored)."""
+    first, second = cm.luminance(*a[:3]), cm.luminance(*b[:3])
+    return (max(first, second) + 0.05) / (min(first, second) + 0.05)
+
+
+# Below this ratio selected text is hard to read, so another palette colour is used.
+_MIN_TEXT_CONTRAST = 3.0
+
+
+def readable_on(fill, preferred, p):
+    """``preferred`` when it is readable on ``fill``, else a palette colour that is.
+
+    Never invents a colour: the alternatives are the palette's own background,
+    foreground, ANSI 0 and ANSI 15.
+    """
+    if _contrast(preferred, fill) >= _MIN_TEXT_CONTRAST:
+        return preferred
+    best = max((preferred, p["ui_bg"], p["ui_text"]), key=lambda c: _contrast(c, fill))
+    if _contrast(best, fill) >= _MIN_TEXT_CONTRAST:
+        return best
+    return max((best, p["black"], p["white"]), key=lambda c: _contrast(c, fill))
+
+
+def tab_icon_color(icon, p):
+    """Properties-tab icon colour that does not vanish on the active tab.
+
+    The active tab is filled with the Primary accent, so an icon using that
+    same colour would be invisible.
+    """
+    def distance(a, b):
+        return sum((x - y) ** 2 for x, y in zip(a[:3], b[:3])) ** 0.5
+
+    fill = p["accent_primary"]
+    if distance(icon, fill) >= 0.25:
+        return icon
+    options = (p["danger_bright"], p["bright_yellow"], p["ui_text"], p["black"], p["white"])
+    for color in options:
+        if distance(color, fill) >= 0.25 and distance(color, p["ui_bg"]) >= 0.25:
+            return color
+    return max(options, key=lambda c: min(distance(c, fill), distance(c, p["ui_bg"])))
+
+
 def _iter_theme_structs(struct, depth=0):
     """Yield a theme struct plus every pointer-reachable child.
 
@@ -347,23 +390,17 @@ def apply_theme_to_blender(palette):
     theme = bpy.context.preferences.themes[0]
     p = palette
 
-    # Finetune: 3D viewport geometry sizes (Themes > 3D Viewport > Geometry).
-    _prefs = None
     try:
         _prefs = bpy.context.preferences.addons[__package__].preferences
-        _sizes = {
-            "edge_width": _prefs.finetune_edge_width,
-            "vertex_size": _prefs.finetune_vertex_size,
-            "facedot_size": _prefs.finetune_facedot_size,
-            "outline_width": _prefs.finetune_outline_width,
-        }
     except Exception:
-        _sizes = {"edge_width": 1, "vertex_size": 3, "facedot_size": 3, "outline_width": 1}
+        _prefs = None
     if _prefs is not None:
         # A palette replaces the native theme, so saved native text/grid
         # snapshots (see prefs._sync_native_*) no longer describe it.
         _try_set(_prefs, 'native_text_snapshot', '')
         _try_set(_prefs, 'native_grid_snapshot', '')
+        _try_set(_prefs, 'native_rows_snapshot', '')
+        _try_set(_prefs, 'native_roundness_snapshot', '')
         # Survives restarts and File > New: the theme now is a palette, so the
         # next apply must not save it as the "previous" (native) theme.
         _try_set(_prefs, 'palette_applied', True)
@@ -454,7 +491,8 @@ def apply_theme_to_blender(palette):
     # Regular: Inner Selected uses the Secondary palette color.
     set_wcol(ui.wcol_regular,
              _rgba(p["outline_color_3"], 0.3), p["widget_bg"], p["accent_secondary"],
-             p["ui_accent_func"], p["widget_text"], p["ui_accent_func_text"])
+             p["ui_accent_func"], p["widget_text"],
+             readable_on(p["accent_secondary"], p["ui_accent_func_text"], p))
 
     set_wcol(ui.wcol_tool,
              _rgba(p["outline_color_3"], 0.3), p["button_bg"], _rgba(p["accent_primary"], 0.5),
@@ -464,12 +502,14 @@ def apply_theme_to_blender(palette):
     # Outline uses Outline 2 at 0.3 alpha.
     set_wcol(ui.wcol_toolbar_item,
              _rgba(p["outline_color_2"], 0.3), p["toolbar_bg"], p["accent_secondary"],
-             p["option_check"], p["toolbar_text"], p["ui_accent_func_text"])
+             p["option_check"], p["toolbar_text"],
+             readable_on(p["accent_secondary"], p["ui_accent_func_text"], p))
 
     # Radio buttons: active state only — Inner Selected = Tertiary accent.
     set_wcol(ui.wcol_radio,
              _rgba(p["outline_color_2"], 0.3), p["widget_bg"], p["accent_tertiary"],
-             p["option_check"], p["widget_text"], p["ui_bg"])
+             p["option_check"], p["widget_text"],
+             readable_on(p["accent_tertiary"], p["ui_bg"], p))
 
     # Shared readable text-field selection across all look styles.
     set_wcol(ui.wcol_text,
@@ -485,12 +525,13 @@ def apply_theme_to_blender(palette):
              p["accent_secondary_text"], p["widget_text"], p["ui_accent_func_text"])
 
     # Toggle: active state only — Inner Selected = Tertiary accent.
-    # Text Selected deliberately mirrors Tab Colors > Text Selected: both take
-    # the Background 1 surface role (p["ui_bg"]), so selected text reads
-    # against the accent fill instead of using fg.
+    # Text Selected prefers the Background 1 surface role (p["ui_bg"]), like
+    # Tab Colors, and switches to another palette colour when that is
+    # unreadable on the fill (Selection is often close to the background).
     set_wcol(ui.wcol_toggle,
              _rgba(p["outline_color_3"], 0.3), p["widget_bg"], p["accent_tertiary"],
-             p["ui_accent_text"], p["widget_text"], p["ui_bg"])
+             p["ui_accent_text"], p["widget_text"],
+             readable_on(p["accent_tertiary"], p["ui_bg"], p))
 
     set_wcol(ui.wcol_num,
              p["input_border"], p["input_bg"], p["ui_selection"],
@@ -536,12 +577,14 @@ def apply_theme_to_blender(palette):
     # List Item: Inner Selected uses the Tertiary palette color.
     set_wcol(ui.wcol_list_item,
              _rgba(p["outline_color_3"], 0.3), p["ui_bg"], p["accent_tertiary"],
-             p["ui_accent_func"], p["widget_text"], p["ui_bg"])
+             p["ui_accent_func"], p["widget_text"],
+             readable_on(p["accent_tertiary"], p["ui_bg"], p))
 
     # Tab: active state only — Inner Selected = Primary accent.
     set_wcol(ui.wcol_tab,
              p["tab_outline"], p["tab_inactive_bg"], p["accent_primary"],
-             p["ui_accent_func"], p["ui_text_muted"], p["ui_bg"])
+             p["ui_accent_func"], p["ui_text_muted"],
+             readable_on(p["accent_primary"], p["ui_bg"], p))
 
     # wcol_pie_menu if available
     try:
@@ -568,6 +611,7 @@ def apply_theme_to_blender(palette):
     _set_color(ui, 'axis_x', p["gizmo_x"])
     _set_color(ui, 'axis_y', p["gizmo_y"])
     _set_color(ui, 'axis_z', p["gizmo_z"])
+    _set_color(ui, 'axis_w', p["node_matte"])
     _set_color(ui, 'gizmo_primary', p["ui_accent"])
     _set_color(ui, 'gizmo_secondary', p["accent_tertiary"])
     _set_color(ui, 'gizmo_a', p["ui_accent"])
@@ -581,28 +625,30 @@ def apply_theme_to_blender(palette):
     # --- Transparent checker ---
     _set_color(ui, 'transparent_checker_primary', p["ui_card"])
     _set_color(ui, 'transparent_checker_secondary', p["ui_panel"])
-    _try_set(ui, 'transparent_checker_size', 10)
 
-    # --- Icon alpha/saturation ---
+    # Part of the look (Blender Light washes icons out), so always set.
     _try_set(ui, 'icon_alpha', 1.0)
     _try_set(ui, 'icon_saturation', 1.0)
-    _try_set(ui, 'icon_border_intensity', 0.0)
+
     # NOTE: menu_shadow_fac / menu_shadow_width are deliberately NOT written —
     # Palette Studio does not influence panel/menu shadow strength or width.
 
-    # --- Icon colors ---
-    _set_color(ui, 'icon_scene', _rgba(p["icon_scene"]))
-    _set_color(ui, 'icon_collection', _rgba(p["icon_collection"]))
-    _set_color(ui, 'icon_object', _rgba(p["icon_object"]))
-    _set_color(ui, 'icon_object_data', _rgba(p["icon_object_data"]))
-    _set_color(ui, 'icon_modifier', _rgba(p["icon_modifier"]))
-    _set_color(ui, 'icon_shading', _rgba(p["icon_shading"]))
+    # --- Icon colors (these also mark the Properties tabs) ---
+    _set_color(ui, 'icon_scene', _rgba(tab_icon_color(p["icon_scene"], p)))
+    _set_color(ui, 'icon_collection', _rgba(tab_icon_color(p["icon_collection"], p)))
+    _set_color(ui, 'icon_object', _rgba(tab_icon_color(p["icon_object"], p)))
+    _set_color(ui, 'icon_object_data', _rgba(tab_icon_color(p["icon_object_data"], p)))
+    _set_color(ui, 'icon_modifier', _rgba(tab_icon_color(p["icon_modifier"], p)))
+    _set_color(ui, 'icon_shading', _rgba(tab_icon_color(p["icon_shading"], p)))
     _set_color(ui, 'icon_folder', _rgba(p["icon_folder"]))
     _set_color(ui, 'icon_autokey', _rgba(p["icon_autokey"]))
 
     # =====================================================================
-    # COLLECTION COLORS
+    # COLLECTION AND STRIP COLORS (strip tags use the same order plus gray)
     # =====================================================================
+    strip_tags = getattr(theme, "strip_color", ())
+    for tag, color in zip(strip_tags, (*p["collection_colors"], p["bright_black"])):
+        _set_color(tag, 'color', color)
     try:
         ccolors = p.get("collection_colors", [])
         for i, cc in enumerate(ccolors):
@@ -667,6 +713,12 @@ def apply_theme_to_blender(palette):
                 _set_color(pc, 'sub_back', _rgba(p["ui_panel_sub"], sub_alpha))
             except AttributeError:
                 pass
+
+    def set_time_region(editor):
+        """Time ruler and marker lines (4.x per-editor, unified in 5.0)."""
+        _set_color(editor, 'time_scrub_background', _rgba(p["ui_panel"], 0.75))
+        _set_color(editor, 'time_marker_line', _rgba(p["warning"], 0.5))
+        _set_color(editor, 'time_marker_line_selected', _rgba(p["ui_accent"], 0.8))
 
     def set_space_gradient(space):
         """Apply common space properties for ThemeSpaceGradient (3D viewport)."""
@@ -733,6 +785,9 @@ def apply_theme_to_blender(palette):
             pass
 
     _set_color(v3d, 'grid', grid_color)
+    _set_color(v3d, 'grid_major', grid_color)  # 5.x: every tenth line
+    _set_color(v3d, 'face', _rgba(p["ui_text"], 0.02))
+    _set_color(v3d, 'face_retopology', _rgba(p["bright_cyan"], 0.1))
     _set_color(v3d, 'wire', p["wire_color"])
     _set_color(v3d, 'wire_edit', p["edit_wire"])
     _set_color(v3d, 'object_selected', p["object_selected_color"])
@@ -763,28 +818,11 @@ def apply_theme_to_blender(palette):
     _set_color(v3d, 'face_dot', p["ui_accent"])
     _set_color(v3d, 'empty', p["ui_text_muted"])
     _set_color(v3d, 'camera', p["ui_text_muted"])
-    # Passepartout (dimmed area around camera frame): a persistent Finetune
-    # pick (Appearance > Viewport), deliberately independent of the applied
-    # palette. COLOR property holds linear light; the theme field takes sRGB
-    # RGB (RNA is a 3-float property without alpha on 4.5/5.2). Without
-    # preferences the default literal #000000 is used instead.
-    if _prefs is not None:
-        try:
-            cam_passepartout = cm.linear_to_srgb(tuple(_prefs.finetune_cam_passepartout))
-        except Exception:
-            cam_passepartout = (0.0, 0.0, 0.0)
-    else:
-        cam_passepartout = (0.0, 0.0, 0.0)
-    try:
-        _set_color(v3d, 'camera_passepartout', cam_passepartout)
-    except Exception:
-        pass
     _set_color(v3d, 'light', p["warning"])
     _set_color(v3d, 'speaker', p["ui_text_muted"])
     _set_color(v3d, 'text_grease_pencil', p["success"])
     _set_color(v3d, 'gp_vertex', p["success"])
     _set_color(v3d, 'gp_vertex_select', p["success_bright"])
-    _try_set(v3d, 'gp_vertex_size', 3)
     _set_color(v3d, 'bone_solid', p["bone_color"])
     _set_color(v3d, 'bone_pose', p["bone_color"])
     _set_color(v3d, 'bone_pose_active', p["bone_color"])
@@ -827,15 +865,13 @@ def apply_theme_to_blender(palette):
     _set_color(v3d, 'extra_face_angle', p["ui_accent"])
     _set_color(v3d, 'extra_face_area', p["magenta"])
     _set_color(v3d, 'bundle_solid', p["ui_card"])
-    _try_set(v3d, 'outline_width', _sizes["outline_width"])
-    _try_set(v3d, 'vertex_size', _sizes["vertex_size"])
-    _try_set(v3d, 'edge_width', _sizes["edge_width"])
-    _try_set(v3d, 'facedot_size', _sizes["facedot_size"])
 
     # =====================================================================
     # PROPERTIES EDITOR
     # =====================================================================
     set_space_generic(theme.properties.space)
+    _set_color(theme.properties, 'match', p["ui_accent"])
+    _set_color(theme.properties, 'active_modifier', p["ui_accent"])
 
     # =====================================================================
     # OUTLINER
@@ -851,7 +887,14 @@ def apply_theme_to_blender(palette):
     _set_color(o, 'selected_object', p["ui_text"])
     _set_color(o, 'active_object', p["ui_text"])
     _set_color(o, 'edited_object', _rgba(p["success"], 0.3))
-    _set_color(o, 'row_alternate', _rgba(p["row_alternate"], 0.5))
+    # Finetune > Alternate Rows: the palette's own stripe unless overridden.
+    rows = _rgba(p["row_alternate"], 0.5)
+    if _prefs is not None:
+        from . import prefs as _prefs_mod
+        _prefs_mod.seed_rows_defaults(rows)
+        if _prefs.finetune_rows_custom:
+            rows = _srgb_from_linear_rgba(tuple(_prefs.finetune_rows))
+    _set_color(o, 'row_alternate', rows)
 
     # =====================================================================
     # TEXT EDITOR
@@ -896,11 +939,11 @@ def apply_theme_to_blender(palette):
         _set_color(ge, 'dopesheet_channel', _rgba(p["ui_panel"], 0.5))
         _set_color(ge, 'dopesheet_subchannel', _rgba(p["ui_card"], 0.5))
         _set_color(ge, 'channels_region', p["ui_panel"])
+        set_time_region(ge)
 
     _set_color(ge, 'lastsel_point', p["ui_text_highlight"])
     _set_color(ge, 'handle_vertex', p["vertex_color"])
     _set_color(ge, 'handle_vertex_select', p["edge_select"])
-    _try_set(ge, 'handle_vertex_size', 4)
     _set_color(ge, 'window_sliders', p["ui_accent"])
 
     # =====================================================================
@@ -923,7 +966,9 @@ def apply_theme_to_blender(palette):
 
     if not _is_5:
         # Source list (channels region); Timeline uses the Dope Sheet theme.
-        _set_color(de.space_list, 'list', p["ui_bg"])
+        _set_color(de, 'channels', _rgba(p["ui_panel"], 0.6))
+        _set_color(de, 'keyframe_generated', p["ui_text_muted"])
+        _set_color(de, 'keyframe_generated_selected', p["ui_text_highlight"])
         # 4.x per-editor: frame_current, keyframes, channels moved to common in 5.0
         _set_color(de, 'frame_current', p["playhead_color"])
         _set_color(de, 'value_sliders', _rgba(p["ui_accent"], 0.3))
@@ -944,9 +989,7 @@ def apply_theme_to_blender(palette):
         _set_color(de, 'keyframe_jitter_selected', p["success"])
         _set_color(de, 'keyframe_movehold', p["magenta"])
         _set_color(de, 'keyframe_movehold_selected', p["bright_magenta"])
-        _set_color(de, 'time_scrub_background', _rgba(p["ui_panel"], 0.75))
-        _set_color(de, 'time_marker_line', _rgba(p["warning"], 0.5))
-        _set_color(de, 'time_marker_line_selected', _rgba(p["ui_accent"], 0.8))
+        set_time_region(de)
 
     # =====================================================================
     # NODE EDITOR
@@ -961,7 +1004,6 @@ def apply_theme_to_blender(palette):
     _set_color(ne, 'wire_select', p["obj_selected"])
     _set_color(ne, 'selected_text', p["ui_selection"])
     _set_color(ne, 'node_backdrop', _rgba(p["ui_bg"], 0.6))
-    _try_set(ne, 'noodle_curving', 5)
 
     # Node type colors
     _set_color(ne, 'converter_node', p["node_converter"])
@@ -980,6 +1022,13 @@ def apply_theme_to_blender(palette):
     _set_color(ne, 'layout_node', p["node_layout"])
     _set_color(ne, 'frame_node', _rgba(p["node_frame"], 0.6))
     _set_color(ne, 'group_socket_node', p["node_group"])
+    _set_color(ne, 'geometry_node', p["node_shader"])
+    _set_color(ne, 'attribute_node', p["node_distort"])
+    _set_color(ne, 'node_outline', _rgba(p["ui_text"], 0.15))
+    _set_color(ne, 'simulation_zone', _rgba(p["node_color"], 0.2))
+    _set_color(ne, 'repeat_zone', _rgba(p["node_pattern"], 0.2))
+    _set_color(ne, 'foreach_geometry_element_zone', _rgba(p["node_distort"], 0.2))
+    _set_color(ne, 'closure_zone', _rgba(p["node_vector"], 0.2))
 
     # =====================================================================
     # NLA EDITOR
@@ -995,6 +1044,8 @@ def apply_theme_to_blender(palette):
     _set_color(nla, 'meta_strips_selected', p["nla_strip_selected"])
     _set_color(nla, 'sound_strips', p["nla_sound"])
     _set_color(nla, 'sound_strips_selected', p["nla_strip_selected"])
+    _set_color(nla, 'active_action', _rgba(p["ui_accent"], 0.4))
+    _set_color(nla, 'active_action_unset', _rgba(p["ui_accent"], 0.2))
     _set_color(nla, 'tweak', p["nla_tweak"])
     _set_color(nla, 'tweak_duplicate', p["nla_tweak_dup"])
 
@@ -1006,9 +1057,8 @@ def apply_theme_to_blender(palette):
         _set_color(nla, 'view_sliders', p["ui_accent"])
         _set_color(nla, 'dopesheet_channel', _rgba(p["ui_panel"], 0.5))
         _set_color(nla, 'dopesheet_subchannel', _rgba(p["ui_card"], 0.5))
-        _set_color(nla, 'time_scrub_background', _rgba(p["ui_panel"], 0.75))
-        _set_color(nla, 'time_marker_line', _rgba(p["warning"], 0.5))
-        _set_color(nla, 'time_marker_line_selected', _rgba(p["ui_accent"], 0.8))
+        _set_color(nla, 'nla_track', p["ui_panel"])
+        set_time_region(nla)
 
     # =====================================================================
     # CONSOLE
@@ -1082,7 +1132,6 @@ def apply_theme_to_blender(palette):
     _set_color(ie, 'vertex', p["vertex_color"])
     _set_color(ie, 'vertex_select', p["edge_select"])
     _set_color(ie, 'vertex_unreferenced', p["danger"])
-    _try_set(ie, 'vertex_size', 3)
     _set_color(ie, 'face_select', _rgba(p["ui_accent"], 0.25))
     _set_color(ie, 'face_dot', p["ui_accent"])
     _set_color(ie, 'editmesh_active', _rgba(p["ui_accent"], 0.5))
@@ -1091,6 +1140,9 @@ def apply_theme_to_blender(palette):
     if not _is_5:
         # 4.x per-editor: frame_current, handles moved to common in 5.0
         _set_color(ie, 'frame_current', p["playhead_color"])
+        _set_color(ie, 'face_back', _rgba(p["ui_accent"], 0.1))
+        _set_color(ie, 'face_front', _rgba(p["ui_accent"], 0.2))
+        _set_color(ie, 'face_retopology', _rgba(p["bright_cyan"], 0.1))
         _set_color(ie, 'handle_free', p["danger"])
         _set_color(ie, 'handle_auto', p["success"])
         _set_color(ie, 'handle_align', p["magenta"])
@@ -1123,12 +1175,13 @@ def apply_theme_to_blender(palette):
     _set_color(se, 'selected_strip', _rgba(p["obj_selected"], 0.5))
     _set_color(se, 'row_alternate', _rgba(p["row_alternate"], 0.5))
     _set_color(se, 'window_sliders', p["ui_accent"])
+    _set_color(se, 'selected_text', _rgba(p["ui_selection"], 0.5))
 
     if not _is_5:
         # 4.x per-editor: frame_current, keyframe, scrubbing moved to common in 5.0
         _set_color(se, 'frame_current', p["playhead_color"])
         _set_color(se, 'keyframe', p["ui_text"])
-        _set_color(se, 'time_scrub_background', _rgba(p["ui_panel"], 0.75))
+        set_time_region(se)
 
     # =====================================================================
     # CLIP EDITOR
@@ -1143,7 +1196,6 @@ def apply_theme_to_blender(palette):
     _set_color(ce, 'locked_marker', p["danger"])
     _set_color(ce, 'handle_vertex', p["vertex_color"])
     _set_color(ce, 'handle_vertex_select', p["edge_select"])
-    _try_set(ce, 'handle_vertex_size', 5)
     _set_color(ce, 'path_before', p["danger"])
     _set_color(ce, 'path_after', p["accent_tertiary"])
     _set_color(ce, 'path_keyframe_before', p["danger"])
@@ -1154,11 +1206,25 @@ def apply_theme_to_blender(palette):
     if not _is_5:
         # 4.x per-editor: frame_current, scrubbing moved to common in 5.0
         _set_color(ce, 'frame_current', p["playhead_color"])
-        _set_color(ce, 'time_scrub_background', _rgba(p["ui_panel"], 0.75))
+        _set_color(ce, 'handle_auto_clamped', p["warning"])
+        _set_color(ce, 'handle_sel_auto_clamped', p["warning"])
+        set_time_region(ce)
 
     # =====================================================================
     # BLENDER 5.0+ UNIFIED THEME SETTINGS
     # =====================================================================
+    if not _is_5:
+        # 4.x source lists / channel regions of every editor that has one.
+        for editor in (theme.dopesheet_editor, theme.graph_editor, theme.nla_editor,
+                       theme.sequence_editor, theme.node_editor, theme.clip_editor,
+                       theme.spreadsheet):
+            space_list = getattr(editor, 'space_list', None)
+            if space_list is not None:
+                _set_color(space_list, 'list', p["ui_bg"])
+                _set_color(space_list, 'list_title', p["ui_text_highlight"])
+                _set_color(space_list, 'list_text', p["ui_text"])
+                _set_color(space_list, 'list_text_hi', p["white"])
+
     if _is_5:
         # --- Regions: Sidebars ---
         sb = _struct(theme, 'regions.sidebars')
@@ -1222,7 +1288,6 @@ def apply_theme_to_blender(palette):
         _set_color(crv, 'handle_sel_auto_clamped', p["warning"])
         _set_color(crv, 'handle_vertex', p["vertex_color"])
         _set_color(crv, 'handle_vertex_select', p["edge_select"])
-        _try_set(crv, 'handle_vertex_size', 4)
 
         # --- User Interface: 5.0 panel properties ---
         # (panel_back, panel_header, panel_sub_back already set above
@@ -1251,6 +1316,11 @@ def apply_theme_to_blender(palette):
                 override_theme_text(theme, text=text_override, selected=sel_override)
             except Exception:
                 pass
+
+    # Finetune sizes, icon border and passepartout.
+    if _prefs is not None:
+        from . import prefs as _prefs_mod
+        _prefs_mod.write_theme_fields(bpy.context, _prefs, palette=True)
 
     # =====================================================================
     # FORCE UI REDRAW

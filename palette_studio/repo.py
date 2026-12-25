@@ -18,10 +18,10 @@
 Repository management for downloading and caching color scheme repos.
 
 Supports six sources:
-  - NvChad base46                   ~105 .lua
-  - iTerm2-Color-Schemes            ~250 .itermcolors (on by default)
-  - tinted-theming base24           ~230 .yaml
-  - kovidgoyal kitty-themes         ~412 .conf
+  - NvChad base46                   ~100 .lua
+  - iTerm2-Color-Schemes            ~630 .itermcolors (on by default)
+  - tinted-theming base24           ~210 .yaml
+  - kovidgoyal kitty-themes         ~410 .conf
   - alacritty/alacritty-theme       ~177 .toml
   - Noctalia schemes                ~11 local .json (dark + light each) plus
     noctalia-dev/community-palettes, downloaded like the other sources
@@ -50,6 +50,7 @@ import io
 import tempfile
 import stat
 import math
+import re
 from contextlib import contextmanager
 
 
@@ -146,6 +147,17 @@ SOURCES = {
 }
 
 
+# Short names shown in brackets next to each palette in the browser.
+SOURCE_LABELS = {
+    "nvchad": "NvChad",
+    "iterm": "iTerm2",
+    "base24": "Base24",
+    "kitty": "Kitty",
+    "alacritty": "Alacritty",
+    NOCTALIA_TAG: "Noctalia",
+}
+
+
 def _source_url(src):
     """Build the pinned archive URL for a source definition."""
     return _GITHUB_ARCHIVE.format(repo=src["repo"], revision=src["revision"])
@@ -186,6 +198,38 @@ def rebase_cache_path(path, old_dir, new_dir):
     except ValueError:
         pass
     return path
+
+
+# <any Blender version folder>/extensions/.user/<repository>/palette_studio/cache/<rest>
+_ANY_CACHE = re.compile(
+    r"^.*[/\\]\.user[/\\][^/\\]+[/\\]palette_studio[/\\]cache[/\\](.+)$", re.S)
+
+
+def current_cache_path(path, cache_dir):
+    """Point a path into another Blender version's cache at the current cache.
+
+    Blender copies preferences and add-on data to a new version folder, but the
+    saved paths still name the old one. Paths outside a Palette Studio cache
+    (local Noctalia schemes) are returned unchanged.
+    """
+    match = _ANY_CACHE.match(path or "")
+    if not match:
+        return path
+    return os.path.join(cache_dir, *re.split(r"[/\\]", match.group(1)))
+
+
+def update_index_paths(cache_dir):
+    """Rewrite index entries from an older version folder that were copied here."""
+    index = load_index()
+    changed = False
+    for theme in index["themes"]:
+        path = current_cache_path(theme["path"], cache_dir)
+        if path != theme["path"] and os.path.isfile(path):
+            theme["path"] = path
+            changed = True
+    if changed:
+        save_index(index)
+    return changed
 
 
 def migrate_legacy_cache():
@@ -257,6 +301,8 @@ def _validate_index(data):
             raise ValueError("Invalid dark flag")
         if "variant" in theme and not isinstance(theme["variant"], str):
             raise ValueError("Invalid variant")
+        if "colors" in theme and not isinstance(theme["colors"], str):
+            raise ValueError("Invalid colour key")
     return data
 
 
@@ -302,22 +348,28 @@ def has_index():
     return any(os.path.isfile(t["path"]) for t in themes)
 
 
+# True while files from the last clear_cache() could not be deleted, so the
+# Unload button stays available for another try.
+clear_incomplete = False
+
+
 def clear_cache():
     """Delete all cached theme files and the saved index.
 
-    Returns the number of top-level entries removed. Missing or locked
-    entries are skipped rather than raising, so Unload can never fail
-    because of a single stubborn file.
+    Returns ``(removed, failed)`` counts of top-level entries. Locked entries
+    are skipped rather than raising. The index goes first, so palettes do not
+    come back later when only some of their files could be deleted.
     """
+    global clear_incomplete
     try:
         cache_dir = get_cache_dir()
+        entries = os.listdir(cache_dir)
     except Exception:
-        return 0
-    if not os.path.isdir(cache_dir):
-        return 0
+        clear_incomplete = True
+        return 0, 1
 
-    removed = 0
-    for entry in os.listdir(cache_dir):
+    removed = failed = 0
+    for entry in sorted(entries, key=lambda name: name != INDEX_FILENAME):
         target = os.path.join(cache_dir, entry)
         try:
             if os.path.isdir(target):
@@ -325,9 +377,12 @@ def clear_cache():
             else:
                 os.remove(target)
             removed += 1
-        except OSError:
+        except FileNotFoundError:
             continue
-    return removed
+        except OSError:
+            failed += 1
+    clear_incomplete = bool(failed)
+    return removed, failed
 
 
 # ----------------------------------------------------------------------
@@ -378,18 +433,23 @@ def noctalia_local_themes():
     No network and no cache: these are real files in the user's config, so
     they are simply indexed alongside whatever was downloaded.
     """
-    from .iterm_parser import noctalia_variants
+    from .iterm_parser import noctalia_variants, palette_fingerprint, parse_theme_file
 
     entries = []
     for path in _noctalia_scheme_paths():
         name = os.path.basename(os.path.dirname(path))
         for variant in noctalia_variants(path):
+            try:
+                colors = palette_fingerprint(parse_theme_file(path, variant))
+            except Exception:
+                colors = ""
             entries.append({
                 "name": "%s (%s)" % (name, variant.capitalize()),
                 "path": path,
                 "source": NOCTALIA_TAG,
                 "dark": variant == "dark",
                 "variant": variant,
+                "colors": colors,
             })
     return entries
 
@@ -803,6 +863,7 @@ def _scan_sources(cache_dir, source_keys):
                 "source": tag,
                 "dark": entry["dark"],
                 "variant": entry.get("variant", ""),
+                "colors": entry.get("colors", ""),
             })
 
         sources_done.append(source_key)
@@ -936,22 +997,28 @@ def get_theme_list():
 
 
 def ensure_index_flags():
-    """Backfill per-theme metadata (dark flag) on indexes written by older
-    versions, then persist. No-op once every entry carries the flag."""
+    """Backfill per-theme metadata (dark flag, colour key) on indexes written
+    by older versions, then persist. No-op once every entry carries both."""
     try:
         index = load_index()
     except Exception:
         return
 
     themes = index.get("themes", [])
-    if not themes or all("dark" in t for t in themes):
+    if not themes or all("dark" in t and "colors" in t for t in themes):
         return
 
-    from .iterm_parser import is_dark_file
+    from .iterm_parser import is_dark_file, palette_fingerprint, parse_theme_file
 
     for t in themes:
         if "dark" not in t:
             t["dark"] = is_dark_file(t.get("path", ""), variant=t.get("variant", ""))
+        if "colors" not in t:
+            try:
+                t["colors"] = palette_fingerprint(
+                    parse_theme_file(t["path"], t.get("variant", "")))
+            except Exception:
+                t["colors"] = ""  # unreadable: never treated as a copy
 
     try:
         save_index(index)
@@ -959,23 +1026,48 @@ def ensure_index_flags():
         pass
 
 
+def hide_exact_copies(themes, preferred=None):
+    """List palettes with the same name AND the same colours only once.
+
+    Works on the visible list, never on the saved index: turning a source off
+    must not hide a palette whose copy came from another source.
+    ``preferred(theme)`` ranks copies (highest stays; ties keep list order).
+    """
+    best = {}
+    for position, theme in enumerate(themes):
+        colors = theme.get("colors")
+        key = (theme["name"].lower(), colors) if colors else position
+        rank = preferred(theme) if preferred else 0
+        if key not in best or rank > best[key][0]:
+            best[key] = (rank, position)
+    keep = {position for _rank, position in best.values()}
+    return [theme for position, theme in enumerate(themes) if position in keep]
+
+
+def _search_key(text):
+    """Lowercase without separators, so "tokyo night" also finds "TokyoNight"."""
+    return re.sub(r"[\s_-]+", "", text.lower())
+
+
 def search_themes(query, theme_list=None):
-    """Filter theme list by search query (fuzzy match — characters must appear in order)."""
+    """Filter the theme list by name.
+
+    Names containing the query win. Only when there are none, fall back to a
+    fuzzy match (the query's characters appear in order).
+    """
     if theme_list is None:
         theme_list = get_theme_list()
-    if not query:
+    q = _search_key(query or "")
+    if not q:
         return theme_list
-    q = query.lower()
 
-    results = []
-    for t in theme_list:
-        name_lower = t["name"].lower()
-        # Fuzzy: each char in query must appear in order
-        qi = 0
-        for ch in name_lower:
-            if qi < len(q) and ch == q[qi]:
-                qi += 1
-        if qi == len(q):
-            results.append(t)
+    keyed = [(_search_key(t["name"]), t) for t in theme_list]
+    exact = [t for name, t in keyed if q in name]
+    if exact:
+        return exact
 
-    return results
+    def in_order(name):
+        chars = iter(name)
+        return all(ch in chars for ch in q)
+
+    return [t for name, t in keyed if in_order(name)]

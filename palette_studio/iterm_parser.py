@@ -998,11 +998,27 @@ def is_dark_file(filepath, default=True, variant=""):
         return default
 
 
+def palette_fingerprint(parsed):
+    """Text key of every colour the add-on uses from a parsed palette.
+
+    Two palettes with the same key look identical once applied. Compared as
+    8-bit colours, because the formats store them with different precision.
+    """
+    def code(color):
+        return "-" if not color else "%02x%02x%02x" % tuple(
+            max(0, min(255, int(round(c * 255)))) for c in color[:3])
+
+    ansi = (list(parsed.get("ansi") or ()) + [None] * 16)[:16]
+    return ",".join(code(c) for c in ansi + [
+        parsed.get(key) for key in ("bg", "fg", "cursor", "selection")])
+
+
 def scan_folder_detailed(folder_path):
     """
     Scan a folder for supported theme files.
 
-    Returns a list of dicts with name, path, source, dark and variant, using
+    Returns a list of dicts with name, path, source, dark, variant and colors
+    (see :func:`palette_fingerprint`), using
     each file's parsed display name. Noctalia schemes yield two entries (Dark
     and Light); a .json that is not a Noctalia scheme yields none. Files that do
     not yield a usable palette are skipped. Deduplicates by lowercase name
@@ -1062,6 +1078,7 @@ def scan_folder_detailed(folder_path):
                         "source": parsed.get("source", ""),
                         "dark": dark,
                         "variant": variant,
+                        "colors": palette_fingerprint(parsed),
                     })
             elif is_dir and depth < 2:
                 _scan_dir(f, depth + 1)
